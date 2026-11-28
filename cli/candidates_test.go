@@ -162,45 +162,88 @@ func useRichInterface(t *testing.T) {
 	t.Cleanup(func() { settingHook = old })
 }
 
-// startSTUN runs a minimal STUN server — a Binding request answered with
-// the asker's address — on 127.0.0.1 twice and on [::1] once. The two v4
-// entries are there to show that every server adds a srflx candidate of
-// its own.
+// fakeSTUN is a minimal STUN server for tests: a Binding request is
+// answered with an address — the asker's own, or, for a family it is
+// given, that fixed one (what a NAT in front of the asker would make of
+// it). Every asker is noted on asks.
+type fakeSTUN struct {
+	v4, v6 net.IP // nil: echo the asker
+	asks   chan string
+}
+
+func newFakeSTUN() *fakeSTUN {
+	return &fakeSTUN{asks: make(chan string, 256)}
+}
+
+// start serves on 127.0.0.1 twice and on [::1] once, and returns the STUN
+// URLs in that order. The two v4 entries are there to show that every
+// server adds a srflx candidate of its own.
+func (s *fakeSTUN) start(t *testing.T) []string {
+	t.Helper()
+	return []string{s.serve(t, "udp4", "127.0.0.1:0"), s.serve(t, "udp4", "127.0.0.1:0"), s.serve(t, "udp6", "[::1]:0")}
+}
+
+func (s *fakeSTUN) serve(t *testing.T, network, addr string) string {
+	t.Helper()
+	pc, err := net.ListenPacket(network, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var req stun.Message
+			if err := req.UnmarshalBinary(buf[:n]); err != nil || req.Type != stun.BindingRequest {
+				continue
+			}
+			asker := from.(*net.UDPAddr)
+			select {
+			case s.asks <- asker.String():
+			default:
+			}
+			mapped := asker.IP
+			if asker.IP.To4() != nil && s.v4 != nil {
+				mapped = s.v4
+			} else if asker.IP.To4() == nil && s.v6 != nil {
+				mapped = s.v6
+			}
+			resp := stun.New()
+			resp.SetType(stun.BindingSuccess)
+			resp.TransactionID = req.TransactionID
+			if err := (stun.XORMappedAddress{IP: mapped, Port: asker.Port}).AddTo(resp); err != nil {
+				continue
+			}
+			resp.Encode()
+			var wire bytes.Buffer
+			_, _ = resp.WriteTo(&wire)
+			_, _ = pc.WriteTo(wire.Bytes(), from)
+		}
+	}()
+	return "stun:" + pc.LocalAddr().String()
+}
+
+// startSTUN runs an echoing fakeSTUN: every server sees the asker at its
+// own address.
 func startSTUN(t *testing.T) []string {
 	t.Helper()
-	serve := func(network, addr string) string {
-		pc, err := net.ListenPacket(network, addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { pc.Close() })
-		go func() {
-			buf := make([]byte, 1500)
-			for {
-				n, from, err := pc.ReadFrom(buf)
-				if err != nil {
-					return
-				}
-				var req stun.Message
-				if err := req.UnmarshalBinary(buf[:n]); err != nil || req.Type != stun.BindingRequest {
-					continue
-				}
-				asker := from.(*net.UDPAddr)
-				resp := stun.New()
-				resp.SetType(stun.BindingSuccess)
-				resp.TransactionID = req.TransactionID
-				if err := (stun.XORMappedAddress{IP: asker.IP, Port: asker.Port}).AddTo(resp); err != nil {
-					continue
-				}
-				resp.Encode()
-				var wire bytes.Buffer
-				_, _ = resp.WriteTo(&wire)
-				_, _ = pc.WriteTo(wire.Bytes(), from)
-			}
-		}()
-		return "stun:" + pc.LocalAddr().String()
+	return newFakeSTUN().start(t)
+}
+
+// deadSTUN is the URL of a v4 port nobody listens on.
+func deadSTUN(t *testing.T) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	return []string{serve("udp4", "127.0.0.1:0"), serve("udp4", "127.0.0.1:0"), serve("udp6", "[::1]:0")}
+	url := "stun:" + pc.LocalAddr().String()
+	pc.Close()
+	return url
 }
 
 // gatherOffer builds a peer under pol, makes an offer and returns what it

@@ -147,10 +147,11 @@ func signalInitiator(ctx context.Context, c sigTransport, p *peer) error {
 	return readyHandshake(ctx, c, attempt)
 }
 
-// signalResponder is the accept-daemon half, symmetric to signalInitiator.
-// Split into recvOffer + responderExchange: the nostr accept path waits
-// for an offer under an unbounded context (like the ssh socket Accept)
-// and mints the exchange deadline only when one lands.
+// signalResponder is the responder's half for a peer that is already
+// built — recvOffer and responderExchange in one. The daemons do not go
+// this way: they build the peer only once the offer is in (answerOffer),
+// so that the STUN pick runs then; the in-process e2e plays its peer
+// through here.
 func signalResponder(ctx context.Context, c sigTransport, p *peer) error {
 	off, err := recvOffer(ctx, c)
 	if err != nil {

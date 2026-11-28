@@ -19,7 +19,9 @@ User=calltun
 Group=calltun
 EnvironmentFile=/etc/calltun/%i.env
 # SSH_ALIAS=peer-host          (ssh_config alias; tor via ProxyCommand there)
-# STUN=stun.cloudflare.com:3478 (or "none" for host candidates only)
+# CALLTUN_STUN=                 (STUN candidates, comma list; a probe picks the
+#                               first live one per address family. Default: the
+#                               built-in collection; "none" = host candidates only)
 # CALLTUN_NO_IF=               (extra interfaces to never gather ICE
 #                               candidates on, comma list; --no-if wins)
 # CALLTUN_IF=eth0              (pin gathering to these interfaces ONLY —

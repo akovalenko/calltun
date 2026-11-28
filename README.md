@@ -77,10 +77,23 @@ arguments without `argv[0]` and returns the exit status, so a multi-call
 binary can embed calltun as an applet (no `os.Exit`, no `flag.CommandLine`).
 
 Common flags: `--dev` (default `--link`), `--mode tun|tap` (default by
-device-name prefix), `--stun LIST` (default `stun.cloudflare.com:3478`;
-`none` = host candidates only). Google STUN got selectively blocked from
-one of our production ISPs with no other UDP impact — anycast Cloudflare
-held up everywhere, `--ice-timeout`, `-v`.
+device-name prefix), `--stun LIST`, `--ice-timeout`, `-v`.
+
+`--stun LIST` names candidates, not a set to use at once: pion opens a
+socket of its own per STUN server and keeps a srflx candidate from each.
+Before a session gathers, a probe sends one Binding request to every
+server on the list — in parallel, from a single socket per address family
+— and pion is handed the first to answer in each family, as an IP literal,
+so what was probed is what is used. A dead or blocked server costs
+nothing: it is not handed over, and gathering does not wait for it. The
+default list is a built-in collection of eight servers (verified from
+three ISPs; Google STUN is not among them — selectively blocked from two
+of those while all other UDP flowed), `CALLTUN_STUN` overrides it for
+unit-driven daemons, `none` means host candidates only, and a single
+entry is an explicit choice that goes to pion as is. The same answers
+tell a public host from a NAT'd one: a server that sees the host at its
+own address means srflx would only restate the host candidates, and no
+STUN is handed to pion at all (unless `--no-host` asked for srflx only).
 `--no-if A,B` — interfaces never to gather ICE candidates on (defaults to
 the served device; see "candidate exclusion" below). `CALLTUN_NO_IF` is
 the env fallback for unit-driven daemons. `--if eth0` (env `CALLTUN_IF`)
@@ -190,10 +203,13 @@ item.
 - **A candidate per address, a srflx per server.** Pion gathers a host
   candidate for every address of every interface it may use, and a srflx
   candidate for every (address, STUN server) once a filter is set — one
-  socket of its own per server, so two servers never share a port. One
-  more address on the WAN interface was enough to push a nostr gift wrap
-  past the strictest relay's 8192 bytes. The candidate knobs cut the
-  list; `-v` shows what is left.
+  socket of its own per server, so two servers never share a port, and a
+  list handed to it as is costs a candidate per server while gathering
+  waits for the dead ones (its STUN timeout, 5s). calltun races the list
+  in a probe and hands it one server per family (see `--stun`). One more
+  address on the WAN interface was enough to push a nostr gift wrap past
+  the strictest relay's 8192 bytes; the candidate knobs cut the list, and
+  `-v` shows what is left.
 - **Each candidate once.** Pion writes every candidate into the SDP
   twice, for ICE components 1 and 2 — next to its own `a=rtcp-mux`, and
   it never opens a second component. calltun drops the RTCP copies before

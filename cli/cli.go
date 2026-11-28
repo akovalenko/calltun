@@ -34,12 +34,8 @@ import (
 )
 
 const (
-	// defaultSTUN kept for compatibility; the real default list lives in
-	// stun.go (defaultSTUNServers). This value is used only when the
-	// collection is somehow empty.
-	defaultSTUN = "stun.cloudflare.com:3478"
-	sockDirEnv  = "CALLTUN_RUN_DIR"
-	sockDirDef  = "/run/calltun"
+	sockDirEnv = "CALLTUN_RUN_DIR"
+	sockDirDef = "/run/calltun"
 )
 
 // Version is set by the build (-ldflags "-X ...cli.Version=...").
@@ -124,7 +120,9 @@ candidates:   --no-if A,B (never on these interfaces) --if eth0 (only on these)
 nostr signaling: --nostr (peer npub/hex; replaces --ssh), --nostr-key (our secret),
 --relays (comma list; default: curated public relays). Signaling rides in NIP-17
 gift wraps, so on the wire it is ordinary nostr DM traffic.
-STUN list: comma-separated host[:port] entries, or "none" for host candidates only.
+STUN list: comma-separated host[:port] entries — candidates, not a set to use at once: a
+probe picks the first live one per address family for ICE (a single entry goes as is);
+"none" = host candidates only. Default: the built-in collection.
 `)
 }
 
@@ -158,7 +156,11 @@ func registerCommon(fs *flag.FlagSet, c *commonFlags) {
 	fs.StringVar(&c.link, "link", "", "link name: signaling socket identity and default device name (required)")
 	fs.StringVar(&c.dev, "dev", "", "tun/tap device to attach to (default: --link)")
 	fs.StringVar(&c.mode, "mode", "", "tun | tap (default: inferred from device name prefix)")
-	fs.StringVar(&c.stun, "stun", defaultSTUN, `comma list of STUN servers, "none" for host candidates only`)
+	// --stun is empty by default on purpose: the empty value is what lets
+	// stunServers fall through to CALLTUN_STUN, then to the built-in
+	// collection. A non-empty default here shadowed both — the daemons ran
+	// on that one server and never saw the collection.
+	fs.StringVar(&c.stun, "stun", "", `comma list of STUN servers to pick one from (default: built-in collection, or CALLTUN_STUN); "none" for host candidates only`)
 	fs.StringVar(&c.iceWait, "ice-timeout", "30s", "how long to wait for ICE to connect after the exchange")
 	fs.BoolVar(&c.verbose, "v", false, "debug logging")
 	fs.BoolVar(&c.forever, "forever", false, "rerun the session in place on any failure (systemd Restart=always without systemd; for experiments)")

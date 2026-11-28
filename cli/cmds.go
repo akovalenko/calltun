@@ -156,37 +156,119 @@ func openSignaling(c *commonFlags, nf *nostrFlags, sshAlias string, extraSSH []s
 }
 
 // initiatorSession brings an initiator from zero to an established link:
-// the peer is built, the offer/answer exchanged over the given transport,
-// and the transport torn down. On success the returned peer has a live
-// data plane, needs no signaling anymore, and is the caller's to release
-// once the link is over; on failure it is released here.
+// the STUN pick, the peer, the offer/answer exchange over the given
+// transport, and the transport torn down. On success the returned peer has
+// a live data plane, needs no signaling anymore, and is the caller's to
+// release once the link is over; on failure it is released here.
 func initiatorSession(ctx context.Context, c *commonFlags, sess sigTransport, teardown func(), pol *gatherPolicy) (*peer, error) {
-	p, err := newPeer(pol)
-	if err != nil {
-		return nil, err
-	}
 	iceWait, err := time.ParseDuration(c.iceWait)
 	if err != nil {
-		p.release()
 		return nil, fmt.Errorf("--ice-timeout: %w", err)
 	}
 	sctx, cancel := context.WithTimeout(ctx, sigSessionTimeout+iceWait)
 	defer cancel()
 
-	sigErr := signalInitiator(sctx, sess, p)
-
-	// Tear the signaling transport down regardless of the outcome; after a
-	// successful exchange the link no longer needs it.
-	sess.Close()
-	if teardown != nil {
-		teardown()
+	closeSignaling := func() {
+		// Regardless of the outcome; after a successful exchange the link
+		// no longer needs the transport.
+		sess.Close()
+		if teardown != nil {
+			teardown()
+		}
 	}
+	// The pick belongs to the attempt: it decides the servers this very
+	// session is built with.
+	picked, err := pickSTUN(sctx, pol)
+	if err != nil {
+		closeSignaling()
+		return nil, err
+	}
+	p, err := newPeer(picked)
+	if err != nil {
+		closeSignaling()
+		return nil, err
+	}
+
+	sigErr := signalInitiator(sctx, sess, p)
+	closeSignaling()
 	if sigErr != nil {
 		p.release()
 		return nil, fmt.Errorf("signaling: %w", sigErr)
 	}
 	lg.Info("signaling complete, transport closed")
 	return p, nil
+}
+
+// answerOffer is the responder's half of an exchange, from an offer in
+// hand to a connected link. The STUN pick and the peer come here rather
+// than when the daemon started — the offer may be hours later, and the
+// servers to use are the ones alive now. The peer is released on failure;
+// on success it is the caller's, with a live data plane.
+func answerOffer(ctx context.Context, c sigTransport, off sigMsg, pol *gatherPolicy) (*peer, error) {
+	picked, err := pickSTUN(ctx, pol)
+	if err != nil {
+		return nil, sendAbortf(c, off.Attempt, "%s", err)
+	}
+	p, err := newPeer(picked)
+	if err != nil {
+		return nil, sendAbortf(c, off.Attempt, "build peer: %v", err)
+	}
+	if err := responderExchange(ctx, c, p, off); err != nil {
+		p.release()
+		return nil, err
+	}
+	return p, nil
+}
+
+// serveOneAccept waits for the initiator's connection — however long that
+// takes, it is the daemon's whole idle life — and serves the one session
+// on it. The exchange deadline starts when the connection lands, not when
+// the daemon did: an acceptor sits for hours before its initiator ever
+// calls, and a deadline counted from the daemon's start has expired by
+// then. (It used to be: the first exchange of every long-idle acceptor
+// failed on the spot, and the restart after that succeeded.)
+func serveOneAccept(ctx context.Context, ln net.Listener, pol *gatherPolicy, exchangeTimeout time.Duration) (*peer, error) {
+	// One session per daemon life (crash-only). Closing the listener right
+	// away REFUSES later dialers instead of parking them in the listen
+	// backlog where nobody would ever read them — a wedged initiator then
+	// fails fast and systemd retries both ends.
+	type accepted struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan accepted, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			ch <- accepted{err: err}
+			return
+		}
+		ln.Close()
+		ch <- accepted{conn: conn}
+	}()
+
+	var conn net.Conn
+	select {
+	case a := <-ch:
+		if a.err != nil {
+			return nil, a.err
+		}
+		conn = a.conn
+	case <-ctx.Done():
+		ln.Close()
+		return nil, ctx.Err()
+	}
+
+	sess := newSigConn(conn)
+	xctx, cancel := context.WithTimeout(ctx, exchangeTimeout)
+	defer cancel()
+	off, err := recvOffer(xctx, sess)
+	var p *peer
+	if err == nil {
+		p, err = answerOffer(xctx, sess, off, pol)
+	}
+	sess.Close()
+	return p, err
 }
 
 func cmdAccept(ctx context.Context, args []string) error {
@@ -224,26 +306,17 @@ func cmdAccept(ctx context.Context, args []string) error {
 		defer dev.Close()
 		lg.Info("device attached", "dev", name)
 
-		p, err := newPeer(pol)
-		if err != nil {
-			return err
-		}
-		// Every way out of this run — failed wait, failed exchange, dead
-		// link — is done with the peer.
-		defer p.release()
 		iceWait, err := time.ParseDuration(c.iceWait)
 		if err != nil {
 			return fmt.Errorf("--ice-timeout: %w", err)
 		}
-		sctx, cancel := context.WithTimeout(ctx, sigSessionTimeout+iceWait)
-		defer cancel()
 
 		// Nostr transport: no local socket, no offer bridge — the daemon
 		// itself watches the relay fan for an offer (one session per run,
 		// crash-only, same as the socket path below). The idle wait for an
 		// offer is unbounded (restarts are somebody else's job, exactly
 		// like the ssh Accept below); the exchange deadline starts when an
-		// offer lands.
+		// offer lands — and so does the peer (answerOffer).
 		if nf.peer != "" {
 			fan, err := nostrTransport(&nf)
 			if err != nil {
@@ -269,11 +342,14 @@ func cmdAccept(ctx context.Context, args []string) error {
 				case <-xc.Done():
 				}
 			}()
-			sigErr := responderExchange(xc, fan, p, off)
+			p, err := answerOffer(xc, fan, off, pol)
 			fan.Close()
-			if sigErr != nil {
-				return fmt.Errorf("signaling: %w", sigErr)
+			if err != nil {
+				return fmt.Errorf("signaling: %w", err)
 			}
+			// Every way out of this run from here — dead link, external
+			// stop — is done with the peer.
+			defer p.release()
 			lg.Info("signaling complete, fan closed")
 			return runTunnel(ctx, p, dev)
 		}
@@ -290,39 +366,13 @@ func cmdAccept(ctx context.Context, args []string) error {
 			return fmt.Errorf("listen %s: %w", path, err)
 		}
 		defer os.Remove(path)
-
-		connCh := make(chan net.Conn, 1)
-		errCh := make(chan error, 1)
-		go func() {
-			conn, err := ln.Accept()
-			if err != nil {
-				errCh <- err
-				return
-			}
-			// One session per daemon life (crash-only). Closing the listener
-			// right away REFUSES later dialers instead of parking them in the
-			// listen backlog where nobody would ever read them — a wedged
-			// initiator then fails fast and systemd retries both ends.
-			ln.Close()
-			connCh <- conn
-		}()
 		lg.Info("waiting for signaling", "socket", path)
 
-		var conn net.Conn
-		select {
-		case conn = <-connCh:
-		case err := <-errCh:
-			return err
-		case <-ctx.Done():
-			return ctx.Err()
+		p, err := serveOneAccept(ctx, ln, pol, sigSessionTimeout+iceWait)
+		if err != nil {
+			return fmt.Errorf("signaling: %w", err)
 		}
-
-		sess := newSigConn(conn)
-		sigErr := signalResponder(sctx, sess, p)
-		sess.Close()
-		if sigErr != nil {
-			return fmt.Errorf("signaling: %w", sigErr)
-		}
+		defer p.release()
 		lg.Info("signaling complete, session closed")
 
 		return runTunnel(ctx, p, dev)
