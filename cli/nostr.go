@@ -312,7 +312,7 @@ func (f *nostrFan) send(m sigMsg) error {
 	// proceeding fragile; warn earlier.
 	cands := strings.Count(m.SDP, "a=candidate:")
 	if n := len(wrap.Content); n > wrapContentMax {
-		return fmt.Errorf("gift wrap is %d bytes, over the relay limit %d (%s: %d ICE candidate lines) — cut the list: --ip ADDR, --host-only, --no-ipv6, --if",
+		return fmt.Errorf("gift wrap is %d bytes, over the relay limit %d (%s: %d ICE candidates) — cut the list: --ip ADDR, --host-only, --no-ipv6, --if",
 			n, wrapContentMax, m.Type, cands)
 	}
 	if n := len(wrap.Content); n > wrapContentWarn {

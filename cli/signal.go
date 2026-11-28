@@ -207,20 +207,43 @@ func responderExchange(ctx context.Context, c sigTransport, p *peer, off sigMsg)
 	return readyHandshake(ctx, c, off.Attempt)
 }
 
-// signalableSDP returns the local description once gathering is over —
-// and refuses one without a single candidate. ICE pairs local candidates
-// with remote ones, so a side that gathered nothing can never connect:
-// sending the description would only burn the whole ICE wait on a link
-// that is dead by construction. That is what a candidate policy matching
-// nothing looks like (--ip not assigned here, --if naming no live
-// interface, --no-host with STUN not answering), so it is named here
-// instead of being left to a timeout.
+// signalableSDP is the local description as it leaves this process, once
+// gathering is over: every candidate once (rtpComponentOnly) — and never
+// one without a single candidate. ICE pairs local candidates with remote
+// ones, so a side that gathered nothing can never connect: sending the
+// description would only burn the whole ICE wait on a link that is dead
+// by construction. That is what a candidate policy matching nothing looks
+// like (--ip not assigned here, --if naming no live interface, --no-host
+// with STUN not answering), so it is named here instead of being left to
+// a timeout.
 func (p *peer) signalableSDP() (string, error) {
 	sdp := p.pc.LocalDescription().SDP
 	if strings.Count(sdp, "a=candidate:") == 0 {
 		return "", fmt.Errorf("no ICE candidates gathered under %q (is the address assigned, the interface up, STUN answering?)", p.pol)
 	}
-	return sdp, nil
+	return rtpComponentOnly(sdp), nil
+}
+
+// rtpComponentOnly drops the RTCP-component copy of every candidate from
+// an SDP. Pion writes each candidate twice, for ICE components 1 and 2
+// (RTP and RTCP) — in the same description that offers a=rtcp-mux, and
+// pion itself never opens a second component: both ride the one ICE
+// transport. The copies are half of the candidate bytes in the message,
+// which on nostr has a relay's gift-wrap limit to fit, and carry nothing:
+// a remote agent pairs candidates by address, not by component.
+func rtpComponentOnly(sdp string) string {
+	var out strings.Builder
+	out.Grow(len(sdp))
+	for _, line := range strings.SplitAfter(sdp, "\n") {
+		// a=candidate:<foundation> <component> <transport> <priority> ...
+		if strings.HasPrefix(line, "a=candidate:") {
+			if f := strings.Fields(line); len(f) > 1 && f[1] == "2" {
+				continue
+			}
+		}
+		out.WriteString(line)
+	}
+	return out.String()
 }
 
 // readyHandshake waits for the peer's ready, bounded: both ICE states are

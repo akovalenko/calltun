@@ -188,12 +188,16 @@ item.
   same-host bench always, in a multi-hop mesh whenever the peer is
   reachable via another link. Never gather on tunnel-routed interfaces.
 - **A candidate per address, a srflx per server.** Pion gathers a host
-  candidate for every address of every interface it may use, a srflx
-  candidate for every (address, STUN server) once a filter is set — and
-  writes each of them into the SDP twice (ICE components 1 and 2). One
+  candidate for every address of every interface it may use, and a srflx
+  candidate for every (address, STUN server) once a filter is set — one
+  socket of its own per server, so two servers never share a port. One
   more address on the WAN interface was enough to push a nostr gift wrap
   past the strictest relay's 8192 bytes. The candidate knobs cut the
   list; `-v` shows what is left.
+- **Each candidate once.** Pion writes every candidate into the SDP
+  twice, for ICE components 1 and 2 — next to its own `a=rtcp-mux`, and
+  it never opens a second component. calltun drops the RTCP copies before
+  signaling: half of the candidate bytes, for nothing.
 - **Raw fd for /dev/net/tun** (no `os.File`/netpoll), the wireguard-go
   pattern. An early bench run saw `read /dev/net/tun: not pollable` with
   another thread TCGETS2+close on the fd per strace; the os.File canary
