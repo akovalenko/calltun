@@ -478,15 +478,17 @@ func TestNostrBacklogFetchesOnlyTheNewest(t *testing.T) {
 }
 
 // needNoRaceDetector skips a test that drops real relay connections.
-// go-nostr's Close races with its own goroutines — the writer sets
-// r.Connection to nil while the closer reads it, and the writer walks
-// the subscriptions while the reader adds one — which is the library's
-// to fix. Production cannot wait for that, so the fan closes what it
-// drops; the tests that do run in the plain build only.
+// However a connection is dropped, go-nostr's close races with its own
+// writer goroutine: it cancels the context and then reads r.Connection,
+// which the writer nils upon that cancel. Any disconnect — the network's
+// included — takes that path; the fan drops connections on a redial, so
+// that sockets do not pile up per ask. The race is the library's to fix
+// (reading the connection before cancelling would do); the tests that
+// drop connections run in the plain build only.
 func needNoRaceDetector(t *testing.T) {
 	t.Helper()
 	if raceDetector {
-		t.Skip("drops real connections: go-nostr's Close races with its own goroutines, the library's to fix")
+		t.Skip("drops real connections: go-nostr's close races with its own writer goroutine, the library's to fix")
 	}
 }
 

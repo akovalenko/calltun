@@ -213,9 +213,9 @@ func (f *nostrFan) reader(url string) {
 
 // readOnce serves one connection lifetime; returns how long the
 // connection lasted and why it ended. The connection lives as long as
-// ctx, the fan's own unless a redial (kick) cancels it — and then the
-// relay is closed, where the fan otherwise leaves its connections to the
-// process.
+// ctx, the fan's own unless a redial (kick) cancels it — and then its
+// websocket is closed, where the fan otherwise leaves its connections to
+// the process.
 func (f *nostrFan) readOnce(ctx context.Context, url string, kick <-chan struct{}) (lived time.Duration, err error) {
 	start := time.Now()
 	f.readerDialing(url)
@@ -225,8 +225,17 @@ func (f *nostrFan) readOnce(ctx context.Context, url string, kick <-chan struct{
 		return 0, fmt.Errorf("connect: %w", err)
 	}
 	defer func() {
-		if kicked(kick) {
-			_ = r.Close()
+		// The websocket, not the relay: go-nostr's Close races with its
+		// own writer twice over, and an outside Close is what causes one
+		// of the two — the library's reader then finds the error later
+		// and writes it while the writer already reads it. Closing the
+		// socket lets the reader find the error first and run the
+		// library's close in order. The other race is in that close
+		// itself (the writer nils r.Connection when the context goes, the
+		// closer reads it after cancelling) and is there on any
+		// disconnect, ours or the network's.
+		if kicked(kick) && r.Connection != nil {
+			_ = r.Connection.Close()
 		}
 	}()
 	// Of the relay's stored part only the newest event is asked for.
