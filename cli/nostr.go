@@ -131,11 +131,12 @@ type nostrFan struct {
 
 	// What each relay's reader is doing; send waits on it (awaitRelays).
 	connsMu sync.Mutex
-	conns   map[string]*nostr.Relay // relays whose reader has a live connection
-	states  map[string]readerState  // ... and what the rest are doing
-	tried   map[string]uint64       // per relay: how many nudges had come when its reader last set out
-	nudges  uint64                  // bumped by every nudge
-	retry   chan struct{}           // closed by nudge: every reader waiting out a backoff retries
+	conns   map[string]*nostr.Relay  // relays whose reader has a live connection
+	states  map[string]readerState   // ... and what the rest are doing
+	tried   map[string]uint64        // per relay: how many nudges had come when its reader last set out
+	nudges  uint64                   // bumped by every nudge
+	retry   chan struct{}            // closed by nudge: every reader waiting out a backoff retries
+	kicks   map[string]chan struct{} // per relay: closed by redial, the reader drops its connection
 
 	supersedeOnce sync.Once
 	supersede     chan struct{} // closed when an offer NEWER than the adopted one arrives
@@ -168,9 +169,26 @@ func (f *nostrFan) reader(url string) {
 	defer f.wg.Done()
 	backoff := 2 * time.Second
 	for f.ctx.Err() == nil {
-		lived, err := f.readOnce(url)
+		// Each connection has its own context, a child of the fan's: a
+		// redial closes the kick channel to end it on purpose.
+		kick := f.armKick(url)
+		ctx, cancel := context.WithCancel(f.ctx)
+		go func() {
+			select {
+			case <-kick:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		lived, err := f.readOnce(ctx, url, kick)
+		cancel()
 		if f.ctx.Err() != nil {
 			return
+		}
+		if kicked(kick) {
+			// Dropped for a redial, not lost: connect again at once.
+			lg.Debug("nostr: relay connection dropped for a redial", "relay", url)
+			continue
 		}
 		if lived >= relayLiveReset {
 			backoff = 2 * time.Second
@@ -180,6 +198,7 @@ func (f *nostrFan) reader(url string) {
 		select {
 		case <-time.After(backoff):
 		case <-retry: // a message is waiting to go out: try again now
+		case <-kick: // dropped for a redial before the backoff ran out
 		case <-f.ctx.Done():
 			return
 		}
@@ -193,15 +212,23 @@ func (f *nostrFan) reader(url string) {
 }
 
 // readOnce serves one connection lifetime; returns how long the
-// connection lasted and why it ended.
-func (f *nostrFan) readOnce(url string) (time.Duration, error) {
+// connection lasted and why it ended. The connection lives as long as
+// ctx, the fan's own unless a redial (kick) cancels it — and then the
+// relay is closed, where the fan otherwise leaves its connections to the
+// process.
+func (f *nostrFan) readOnce(ctx context.Context, url string, kick <-chan struct{}) (lived time.Duration, err error) {
 	start := time.Now()
 	f.readerDialing(url)
 	defer f.readerIdle(url)
-	r, err := nostr.RelayConnect(f.ctx, url)
+	r, err := nostr.RelayConnect(ctx, url)
 	if err != nil {
 		return 0, fmt.Errorf("connect: %w", err)
 	}
+	defer func() {
+		if kicked(kick) {
+			_ = r.Close()
+		}
+	}()
 	// Of the relay's stored part only the newest event is asked for.
 	// Nothing stored is acted upon, and a key that has been asked at for
 	// hours has hundreds of wraps waiting — every (re)connection would
@@ -209,7 +236,7 @@ func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 	// throttled link never get to the EOSE. `limit` bounds the stored
 	// query; what the relay passes on after the EOSE is not limited.
 	since := nostr.Timestamp(time.Now().Add(-wrapBackdate).Unix())
-	sub, err := r.Subscribe(f.ctx, nostr.Filters{{
+	sub, err := r.Subscribe(ctx, nostr.Filters{{
 		Kinds: []int{nostr.KindGiftWrap},
 		Tags:  nostr.TagMap{"p": []string{f.pub}},
 		Since: &since,
@@ -243,8 +270,8 @@ func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 			case !drop:
 				select {
 				case f.events <- fe:
-				case <-f.ctx.Done():
-					return time.Since(start), f.ctx.Err()
+				case <-ctx.Done():
+					return time.Since(start), ctx.Err()
 				}
 			}
 		case <-eose:
@@ -254,8 +281,8 @@ func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 			// up but delivers nothing (the EOSE never comes).
 			eose, draining = nil, false
 			lg.Info("nostr: relay listening", "relay", url, "backlog_offers_ignored", ignored)
-		case <-f.ctx.Done():
-			return time.Since(start), f.ctx.Err()
+		case <-ctx.Done():
+			return time.Since(start), ctx.Err()
 		}
 	}
 }
@@ -608,6 +635,47 @@ func (f *nostrFan) awaitRelays(ctx context.Context) error {
 		case <-tick.C:
 		}
 	}
+}
+
+// kicked says whether a redial closed the reader's kick channel.
+func kicked(kick <-chan struct{}) bool {
+	select {
+	case <-kick:
+		return true
+	default:
+		return false
+	}
+}
+
+// armKick gives a reader a fresh redial channel for its next connection.
+func (f *nostrFan) armKick(url string) chan struct{} {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	if f.kicks == nil {
+		f.kicks = make(map[string]chan struct{})
+	}
+	kick := make(chan struct{})
+	f.kicks[url] = kick
+	return kick
+}
+
+// redial drops every connection the fan holds, to be made again at once,
+// so that the next message goes out over connections younger than
+// itself. It is for an initiator asking again: on a network that lets a
+// session to a relay live for a matter of seconds (one ISP did, for
+// every relay tried), an ask over the connections of ten seconds ago is
+// a publish that only times out.
+func (f *nostrFan) redial() {
+	f.connsMu.Lock()
+	f.conns = nil // no stale connection is picked for publishing from here on
+	for url, kick := range f.kicks {
+		if kick != nil {
+			close(kick)
+			f.kicks[url] = nil
+		}
+	}
+	f.nudges++ // every reader owes a try again: send waits for the new connections
+	f.connsMu.Unlock()
 }
 
 // answerWait makes the fan a transport the initiator asks again on: an

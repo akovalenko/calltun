@@ -47,7 +47,10 @@ busy before its EOSE, and whatever came in before that was drained as
 backlog, live offers included. So
 the initiator asks again: an offer left unanswered for 10 s goes out once
 more under a fresh attempt id, the same candidates, until the session's
-deadline. A responder takes the first live offer at once — there is no
+deadline — and over fresh relay connections: every ask but the first
+drops the initiator's connections and makes new ones, because on a
+network that lets a session to a relay live for a matter of seconds an
+ask over the old ones is a publish that only times out. A responder takes the first live offer at once — there is no
 settle window — and a newer one arriving mid-exchange supersedes the
 zombie. In the other direction, only an answer echoing the current
 attempt id is accepted, and the exchange itself enforces it: an answer or

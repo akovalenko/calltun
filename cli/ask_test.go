@@ -158,6 +158,7 @@ type scriptedTransport struct {
 	armed     chan struct{}
 	once      sync.Once
 	nonOffers int
+	redials   int
 }
 
 func newScripted(wait time.Duration, answerOn int) *scriptedTransport {
@@ -198,6 +199,13 @@ func (s *scriptedTransport) Close() error { return nil }
 
 func (s *scriptedTransport) answerWait() time.Duration { return s.wait }
 
+// redial is what a re-asking transport does before asking again.
+func (s *scriptedTransport) redial() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.redials++
+}
+
 // An offer left unanswered is asked again under a fresh attempt id — the
 // same SDP, the candidates are alive — and the answer to the latest ask
 // is the one taken.
@@ -233,6 +241,10 @@ func TestOfferAskedAgainWhileUnanswered(t *testing.T) {
 	// Nothing but the offer goes out before an answer: no ready, no abort.
 	if scripted.nonOffers != 0 {
 		t.Fatalf("%d non-offer messages left while unanswered", scripted.nonOffers)
+	}
+	// And every ask but the first went out over connections made for it.
+	if scripted.redials != len(scripted.offers)-1 {
+		t.Fatalf("%d redials for %d asks: one before each ask but the first", scripted.redials, len(scripted.offers))
 	}
 }
 

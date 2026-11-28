@@ -138,6 +138,7 @@ func awaitLive(t *testing.T, f *nostrFan, n int) {
 // whose connections drop and come back; supersede.
 func TestNostrLiveE2E(t *testing.T) {
 	relays := liveRelays(t, "1")
+	useRichInterface(t) // for the peers of the last round
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
@@ -208,6 +209,47 @@ func TestNostrLiveE2E(t *testing.T) {
 	}
 	initiator.Close()
 	responder.Close()
+
+	// The daemons' own sequence, with the real exchange code: the
+	// initiator asks again (every ask but the first over connections made
+	// for it), and a responder that comes up only after the first ask
+	// went out answers the next one.
+	p = newPair()
+	old := nostrAnswerWait
+	nostrAnswerWait = 3 * time.Second
+	t.Cleanup(func() { nostrAnswerWait = old })
+	pol := &gatherPolicy{}
+	offerer, err := newPeer(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offerer.release()
+	initiator = p.initiatorFan(t, relays)
+	initErr := make(chan error, 1)
+	t0 := time.Now()
+	go func() { initErr <- signalInitiator(ctx, initiator, offerer) }()
+	time.Sleep(time.Second) // the first ask is out, with nobody listening
+	comer := p.responderFan(t, relays)
+	accepted := make(chan error, 1)
+	go func() {
+		off, err := comer.recvCtx(ctx)
+		if err == nil {
+			var connected *peer
+			if connected, err = answerOffer(ctx, comer, off, pol); err == nil {
+				connected.release()
+			}
+		}
+		accepted <- err
+	}()
+	if err := <-initErr; err != nil {
+		t.Fatalf("re-ask: initiator: %v", err)
+	}
+	if err := <-accepted; err != nil {
+		t.Fatalf("re-ask: responder: %v", err)
+	}
+	t.Logf("re-ask: the late responder's link came up %.1fs after the initiator started", time.Since(t0).Seconds())
+	initiator.Close()
+	comer.Close()
 }
 
 // TestNostrLiveOld is the long half: an acceptor that has been waiting

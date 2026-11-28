@@ -151,8 +151,15 @@ func signalInitiator(ctx context.Context, c sigTransport, p *peer) error {
 // offers that arrive after it started listening, and without asking
 // again a lost offer would cost the whole session's wait.
 func askUntilAnswered(ctx context.Context, c sigTransport, offer sigMsg) (sigMsg, string, error) {
-	wait := answerWaitOf(c)
+	var reask reaskTransport
+	wait := time.Duration(0)
+	if r, ok := c.(reaskTransport); ok {
+		reask, wait = r, r.answerWait()
+	}
 	for again := 0; ; again++ {
+		if again > 0 {
+			reask.redial() // over connections made for this ask, not ten seconds old
+		}
 		attempt := newAttemptId()
 		offer.Attempt = attempt
 		if err := c.send(offer); err != nil {
@@ -218,14 +225,13 @@ func awaitAttempt(ctx context.Context, c sigTransport, attempt string, aborts bo
 	}
 }
 
-// answerWaitOf is how long the transport wants an offer left unanswered
-// before it is sent again: zero on a transport that serves one offer per
-// connection (ssh) — there is no backlog for the offer to be lost in.
-func answerWaitOf(c sigTransport) time.Duration {
-	if reasking, ok := c.(interface{ answerWait() time.Duration }); ok {
-		return reasking.answerWait()
-	}
-	return 0
+// reaskTransport is a transport an unanswered offer is asked again on:
+// how long an offer waits for its answer, and a way to drop what carries
+// the messages so that the next ask goes out over something new. The
+// transports that serve one offer per connection (ssh) are not one.
+type reaskTransport interface {
+	answerWait() time.Duration
+	redial()
 }
 
 // signalResponder is the responder's half for a peer that is already
