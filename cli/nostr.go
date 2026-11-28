@@ -202,11 +202,18 @@ func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 	if err != nil {
 		return 0, fmt.Errorf("connect: %w", err)
 	}
+	// Of the relay's stored part only the newest event is asked for.
+	// Nothing stored is acted upon, and a key that has been asked at for
+	// hours has hundreds of wraps waiting — every (re)connection would
+	// download them all before it could hear anything live, and on a
+	// throttled link never get to the EOSE. `limit` bounds the stored
+	// query; what the relay passes on after the EOSE is not limited.
 	since := nostr.Timestamp(time.Now().Add(-wrapBackdate).Unix())
 	sub, err := r.Subscribe(f.ctx, nostr.Filters{{
 		Kinds: []int{nostr.KindGiftWrap},
 		Tags:  nostr.TagMap{"p": []string{f.pub}},
 		Since: &since,
+		Limit: 1,
 	}})
 	if err != nil {
 		return time.Since(start), fmt.Errorf("subscribe: %w", err)

@@ -79,6 +79,8 @@ func Main(args []string) int {
 		err = cmdExit(ctx, rest)
 	case "stun-probe":
 		err = cmdStunProbe(ctx, rest)
+	case "relay-probe":
+		err = cmdRelayProbe(ctx, rest)
 	case "nostr-keygen":
 		err = cmdNostrKeygen(ctx, rest)
 	case "version", "-version", "--version":
@@ -110,6 +112,7 @@ func usage() {
   calltun accept --link NAME [--nostr PEER --nostr-key FILE] [flags]    responder daemon
   calltun offer  --link NAME                                           sshd-forced bridge
   calltun nostr-keygen FILE                                            mint a nostr identity, print keys
+  calltun relay-probe [--relays LIST] [--at 1,10,20,30,60] [--window 4s]  measure relays as calltun uses them
   calltun version
 
 common flags: --link NAME --dev NAME --mode tun|tap --stun LIST --ice-timeout 30s -v

@@ -39,7 +39,12 @@ Offers are not store-and-forward. A relay hands a new subscriber its
 stored events, then EOSE, then whatever is published from then on; the
 stored part is a backlog, and a responder drains it without acting on it
 — an offer that went out before it was listening is not answered, whoever
-sent it and however fresh. (The same holds after a relay reconnect.) So
+sent it and however fresh. (The same holds after a relay reconnect.) Only
+the newest stored event is asked for: nothing stored is acted upon, and a
+key that has been asked at for hours has hundreds of wraps waiting on
+every relay — downloading them on each (re)connection kept a responder
+busy before its EOSE, and whatever came in before that was drained as
+backlog, live offers included. So
 the initiator asks again: an offer left unanswered for 10 s goes out once
 more under a fresh attempt id, the same candidates, until the session's
 deadline. A responder takes the first live offer at once — there is no
@@ -50,6 +55,20 @@ an abort naming another attempt is ignored, whoever delivers it. A
 responder that comes up late therefore costs one re-ask (about 10 s), not
 a session's wait — and a responder that restarts no longer answers offers
 whose initiator is long gone.
+
+Before trusting a relay from a given network, measure it there:
+
+    calltun relay-probe [--relays LIST] [--at 1,10,20,30,60] [--window 4s]
+
+This takes each relay through calltun's own motions on one pair of
+connections — subscribe, EOSE, then a DM from a stranger's key and the
+answer to it — right after connecting and again after deliberate pauses.
+It is not a connect test: a network can let a TLS session to a relay live
+for ten seconds and then blackhole it while the TCP connection stays up
+(observed from one ISP on every public relay tried: all of a fan at once,
+idle or not), and a connect-only probe passes such relays while calltun
+does not. The report ends with the relays that carried an exchange at
+each probe time, as a ready `--relays` value.
 
 ## Modes
 

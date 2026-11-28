@@ -25,10 +25,12 @@ import (
 )
 
 type fakeRelay struct {
-	url        string
-	slowAccept time.Duration // wait this long before completing the websocket handshake
-	eoses      chan string   // subscription ids, as their EOSE goes out
-	published  atomic.Int32
+	url         string
+	slowAccept  time.Duration // wait this long before completing the websocket handshake
+	silentAt    time.Time     // from then on nothing is processed: the blackhole a DPI leaves behind
+	eoses       chan string   // subscription ids, as their EOSE goes out
+	published   atomic.Int32
+	sentBacklog atomic.Int32 // stored events handed to subscribers, all REQs together
 
 	mu    sync.Mutex
 	store []*nostr.Event
@@ -86,6 +88,10 @@ func reserveAddr(t *testing.T) string {
 	return addr
 }
 
+// dieIn makes the relay go silent after d: connections stay up, but no
+// message is answered or forwarded any more.
+func (r *fakeRelay) dieIn(d time.Duration) { r.silentAt = time.Now().Add(d) }
+
 func (r *fakeRelay) serve(ctx context.Context, w http.ResponseWriter, req *http.Request) {
 	if r.slowAccept > 0 {
 		select {
@@ -115,12 +121,23 @@ func (r *fakeRelay) serve(ctx context.Context, w http.ResponseWriter, req *http.
 		if typ != websocket.MessageText {
 			continue
 		}
+		if !r.silentAt.IsZero() && time.Now().After(r.silentAt) {
+			<-ctx.Done() // silent: held open, nothing answered
+			return
+		}
 		switch m := nostr.ParseMessage(string(data)).(type) {
 		case *nostr.ReqEnvelope:
 			sub := &fakeSub{id: m.SubscriptionID, filters: m.Filters}
 			r.mu.Lock()
-			for _, ev := range r.store {
-				if m.Filters.Match(ev) {
+			// The stored part, newest first, at most `limit` of it.
+			sent := 0
+			for i := len(r.store) - 1; i >= 0; i-- {
+				if len(m.Filters) > 0 && m.Filters[0].Limit > 0 && sent >= m.Filters[0].Limit {
+					break
+				}
+				if ev := r.store[i]; m.Filters.Match(ev) {
+					sent++
+					r.sentBacklog.Add(1)
 					conn.send(ctx, &nostr.EventEnvelope{SubscriptionID: &sub.id, Event: *ev})
 				}
 			}
@@ -396,6 +413,43 @@ func TestNostrSendWakesARetryingReader(t *testing.T) {
 	}
 	if got := late.published.Load(); got != 1 {
 		t.Fatalf("the retrying reader was not woken: its relay got %d events", got)
+	}
+}
+
+// The stored part is not downloaded whole. A key that has been asked
+// at for hours has hundreds of wraps on every relay; fetching them on
+// each (re)connection kept the acceptor busy before its EOSE — for good
+// on a throttled link — and whatever came in before that was drained as
+// backlog, live offers included. One event is asked for, so the EOSE
+// comes at once.
+func TestNostrBacklogFetchesOnlyTheNewest(t *testing.T) {
+	relay := startRelay(t)
+	skA, _, skB, pubB := testIdentities(t)
+	initiator := fanOver(t, skA, pubB, relay)
+	relay.awaitEOSE(t, 1)
+	for i := 0; i < 6; i++ {
+		if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: fmt.Sprintf("old-%d", i)}); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+	}
+	responder := fanOver(t, skB, initiator.pub, relay)
+	relay.awaitEOSE(t, 1)
+	deadline := time.Now().Add(5 * time.Second)
+	for relay.sentBacklog.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond) // whatever else the relay would send
+	if got := relay.sentBacklog.Load(); got != 1 {
+		t.Fatalf("the responder was handed %d stored events, want the newest one", got)
+	}
+	// And it hears what comes after.
+	if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: "live"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if off, err := responder.recvCtx(ctx); err != nil || off.Attempt != "live" {
+		t.Fatalf("live offer: %+v %v", off, err)
 	}
 }
 
