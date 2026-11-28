@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -24,9 +25,10 @@ import (
 )
 
 type fakeRelay struct {
-	url       string
-	eoses     chan string // subscription ids, as their EOSE goes out
-	published atomic.Int32
+	url        string
+	slowAccept time.Duration // wait this long before completing the websocket handshake
+	eoses      chan string   // subscription ids, as their EOSE goes out
+	published  atomic.Int32
 
 	mu    sync.Mutex
 	store []*nostr.Event
@@ -45,16 +47,53 @@ type fakeConn struct {
 	subs map[string]*fakeSub
 }
 
+func newFakeRelay() *fakeRelay {
+	return &fakeRelay{eoses: make(chan string, 64), subs: map[*fakeSub]*fakeConn{}}
+}
+
+// startRelay runs a relay on a port of its own.
 func startRelay(t *testing.T) *fakeRelay {
 	t.Helper()
-	r := &fakeRelay{eoses: make(chan string, 64), subs: map[*fakeSub]*fakeConn{}}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { r.serve(req.Context(), w, req) }))
-	t.Cleanup(srv.Close)
-	r.url = "ws" + strings.TrimPrefix(srv.URL, "http")
+	r := newFakeRelay()
+	r.listen(t, "127.0.0.1:0")
 	return r
 }
 
+// listen serves on addr (port 0 for any) for the rest of the test.
+func (r *fakeRelay) listen(t *testing.T, addr string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { r.serve(req.Context(), w, req) }))
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+	r.url = "ws" + strings.TrimPrefix(srv.URL, "http")
+}
+
+// reserveAddr returns a loopback address whose port is free right now; a
+// relay can be brought up on it later.
+func reserveAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
+}
+
 func (r *fakeRelay) serve(ctx context.Context, w http.ResponseWriter, req *http.Request) {
+	if r.slowAccept > 0 {
+		select {
+		case <-time.After(r.slowAccept):
+		case <-ctx.Done():
+			return
+		}
+	}
 	c, err := websocket.Accept(w, req, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return
@@ -153,7 +192,12 @@ func (r *fakeRelay) awaitPublished(t *testing.T, n int32) {
 
 func fanOver(t *testing.T, sk, peer string, relay *fakeRelay) *nostrFan {
 	t.Helper()
-	f, err := newNostrFan(sk, peer, []string{relay.url})
+	return fanOverURLs(t, sk, peer, relay.url)
+}
+
+func fanOverURLs(t *testing.T, sk, peer string, urls ...string) *nostrFan {
+	t.Helper()
+	f, err := newNostrFan(sk, peer, urls)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,6 +336,66 @@ func TestNostrPublishLeavesNothingBehind(t *testing.T) {
 	}
 	if leaked := counted() - before; leaked >= sends {
 		t.Fatalf("%d goroutines stayed behind after %d publishes", leaked, sends)
+	}
+}
+
+// The first message goes to the whole fan, not to whichever relay
+// connected first: a daemon's first offer is ready while its readers are
+// still a second or two apart. (Observed live: the first offer reached
+// one relay of three, the other two "not connected".)
+func TestNostrSendWaitsForConnectingRelays(t *testing.T) {
+	fast := startRelay(t)
+	slow := newFakeRelay()
+	slow.slowAccept = 700 * time.Millisecond
+	slow.listen(t, "127.0.0.1:0")
+	skA, _, _, pubB := testIdentities(t)
+	initiator := fanOverURLs(t, skA, pubB, fast.url, slow.url)
+
+	if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: "a1"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	for name, r := range map[string]*fakeRelay{"fast": fast, "slow": slow} {
+		if got := r.published.Load(); got != 1 {
+			t.Fatalf("the %s relay got %d events, want the message", name, got)
+		}
+	}
+}
+
+// A relay that is down does not hold the message back: after the grace
+// the rest carry it.
+func TestNostrSendSkipsDeadRelay(t *testing.T) {
+	live := startRelay(t)
+	skA, _, _, pubB := testIdentities(t)
+	initiator := fanOverURLs(t, skA, pubB, live.url, "ws://"+reserveAddr(t))
+
+	t0 := time.Now()
+	if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: "a1"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if took := time.Since(t0); took > publishStraggler+3*time.Second {
+		t.Fatalf("a dead relay held the message back for %v", took)
+	}
+	if got := live.published.Load(); got != 1 {
+		t.Fatalf("the live relay got %d events, want the message", got)
+	}
+}
+
+// A reader waiting out a retry backoff is woken when there is something
+// to publish, and its relay gets the message — once it is back up.
+func TestNostrSendWakesARetryingReader(t *testing.T) {
+	live := startRelay(t)
+	addr := reserveAddr(t)
+	skA, _, _, pubB := testIdentities(t)
+	initiator := fanOverURLs(t, skA, pubB, live.url, "ws://"+addr)
+	time.Sleep(300 * time.Millisecond) // the second reader has failed its first dial and is waiting to retry
+	late := newFakeRelay()
+	late.listen(t, addr)
+
+	if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: "a1"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if got := late.published.Load(); got != 1 {
+		t.Fatalf("the retrying reader was not woken: its relay got %d events", got)
 	}
 }
 

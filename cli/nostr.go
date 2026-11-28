@@ -131,6 +131,8 @@ type nostrFan struct {
 
 	connsMu sync.Mutex
 	conns   map[string]*nostr.Relay // relays whose reader has a live connection
+	dialing map[string]bool         // relays whose reader is establishing one right now
+	retry   chan struct{}           // closed by nudge: every reader waiting out a backoff retries
 
 	supersedeOnce sync.Once
 	supersede     chan struct{} // closed when an offer NEWER than the adopted one arrives
@@ -146,6 +148,7 @@ func newNostrFan(sk, peer string, relays []string) (*nostrFan, error) {
 		events:    make(chan fanEvent, 64),
 		seen:      make(map[string]struct{}),
 		supersede: make(chan struct{}),
+		retry:     make(chan struct{}),
 	}
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	for _, url := range relays {
@@ -170,8 +173,10 @@ func (f *nostrFan) reader(url string) {
 			backoff = 2 * time.Second
 		}
 		lg.Warn("nostr relay reader stopped, retrying", "relay", url, "err", err, "backoff", backoff)
+		retry := f.retryChan()
 		select {
 		case <-time.After(backoff):
+		case <-retry: // a message is waiting to go out: try again now
 		case <-f.ctx.Done():
 			return
 		}
@@ -188,6 +193,8 @@ func (f *nostrFan) reader(url string) {
 // connection lasted and why it ended.
 func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 	start := time.Now()
+	f.setDialing(url, true)
+	defer f.setDialing(url, false)
 	r, err := nostr.RelayConnect(f.ctx, url)
 	if err != nil {
 		return 0, fmt.Errorf("connect: %w", err)
@@ -372,8 +379,8 @@ func (f *nostrFan) send(m sigMsg) error {
 	// goroutine — so opened per message it either leaks (a websocket and
 	// five goroutines each, for the rest of the process: measured) or
 	// trips that race. The readers connect in the background, so the
-	// first message may be ready before any of them is up: wait for one.
-	if err := f.awaitRelay(fanCtx); err != nil {
+	// first message is often ready before they are: wait for them.
+	if err := f.awaitRelays(fanCtx); err != nil {
 		return err
 	}
 	type res struct {
@@ -384,8 +391,8 @@ func (f *nostrFan) send(m sigMsg) error {
 	for _, url := range f.relays {
 		r := f.conn(url)
 		if r == nil {
-			// That relay's reader is between connections; the rest carry it.
-			resCh <- res{url, errors.New("relay not connected (its reader is reconnecting)")}
+			// Still not up after the grace; the rest carry it.
+			resCh <- res{url, errors.New("no connection in time (its reader is still connecting, or waiting to retry)")}
 			continue
 		}
 		go func(url string, r *nostr.Relay) {
@@ -447,27 +454,87 @@ func (f *nostrFan) setConn(url string, r *nostr.Relay) {
 	f.conns[url] = r
 }
 
+// setDialing says whether the reader is establishing its connection to
+// the relay right now — as opposed to waiting out a retry backoff.
+func (f *nostrFan) setDialing(url string, on bool) {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	if !on {
+		delete(f.dialing, url)
+		return
+	}
+	if f.dialing == nil {
+		f.dialing = make(map[string]bool)
+	}
+	f.dialing[url] = true
+}
+
 func (f *nostrFan) conn(url string) *nostr.Relay {
 	f.connsMu.Lock()
 	defer f.connsMu.Unlock()
 	return f.conns[url]
 }
 
-// awaitRelay waits until at least one relay of the fan has a live
-// connection, or for ctx.
-func (f *nostrFan) awaitRelay(ctx context.Context) error {
+func (f *nostrFan) connsCount() (live, dialing int) {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	return len(f.conns), len(f.dialing)
+}
+
+// nudge wakes every reader waiting out a retry backoff: there is a
+// message to publish, and a relay of the fan should get its chance now
+// rather than when the backoff runs out.
+func (f *nostrFan) nudge() {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	if f.retry != nil {
+		close(f.retry)
+	}
+	f.retry = make(chan struct{})
+}
+
+func (f *nostrFan) retryChan() chan struct{} {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	if f.retry == nil {
+		f.retry = make(chan struct{})
+	}
+	return f.retry
+}
+
+// awaitRelays waits for the fan's connections before a message goes out:
+// first for one relay — there is nothing to publish over until then —
+// then, for the straggler grace, for the rest that are still being
+// established. A relay that stays down must not hold the message back:
+// after the grace the live relays carry it. (Waiting for the first relay
+// alone was not enough either: at a daemon's start the readers are a
+// second or two apart, and the first offer went to one relay of three.)
+func (f *nostrFan) awaitRelays(ctx context.Context) error {
+	f.nudge()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		f.connsMu.Lock()
-		connected := len(f.conns)
-		f.connsMu.Unlock()
-		if connected > 0 {
-			return nil
+		if live, _ := f.connsCount(); live > 0 {
+			break
 		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("nostr: no relay connected: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
+	grace := time.NewTimer(publishStraggler)
+	defer grace.Stop()
+	for {
+		live, dialing := f.connsCount()
+		if live >= len(f.relays) || dialing == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil // the publishes report it
+		case <-grace.C:
+			return nil
 		case <-tick.C:
 		}
 	}
