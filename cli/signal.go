@@ -97,8 +97,9 @@ func (s *sigConn) Close() error { return s.c.Close() }
 const sigReadyTimeout = 15 * time.Second
 
 // signalInitiator runs the offer/answer exchange on the `up` side: send the
-// offer (after gathering), apply the answer, wait for ICE to connect, then
-// a final ready/ready handshake. The transport is closed by the caller.
+// offer (after gathering) and get the answer to it, apply the answer, wait
+// for ICE to connect, then a final ready/ready handshake. The transport is
+// closed by the caller.
 func signalInitiator(ctx context.Context, c sigTransport, p *peer) error {
 	offer, err := p.pc.CreateOffer(nil)
 	if err != nil {
@@ -116,15 +117,9 @@ func signalInitiator(ctx context.Context, c sigTransport, p *peer) error {
 	if err != nil {
 		return err
 	}
-	attempt := newAttemptId()
-	if err := c.send(sigMsg{Type: "offer", SDP: sdp, Attempt: attempt}); err != nil {
-		return fmt.Errorf("send offer: %w", err)
-	}
-	lg.Debug("offer sent", "attempt", attempt, "sdp", sdp)
-
-	ans, err := c.recvCtx(ctx)
+	ans, attempt, err := askUntilAnswered(ctx, c, sigMsg{Type: "offer", SDP: sdp})
 	if err != nil {
-		return fmt.Errorf("recv answer: %w", err)
+		return err
 	}
 	switch ans.Type {
 	case "answer":
@@ -145,6 +140,92 @@ func signalInitiator(ctx context.Context, c sigTransport, p *peer) error {
 		return fmt.Errorf("send ready: %w", err)
 	}
 	return readyHandshake(ctx, c, attempt)
+}
+
+// askUntilAnswered sends the offer and returns the answer to that very
+// offer: only a message echoing the attempt id it went out under counts
+// — an answer that names none names no offer of ours. On a transport
+// that says so (nostr), an offer left unanswered for that transport's
+// wait goes out again under a fresh attempt id — the same candidates,
+// they live as long as this process. There a responder acts only on
+// offers that arrive after it started listening, and without asking
+// again a lost offer would cost the whole session's wait.
+func askUntilAnswered(ctx context.Context, c sigTransport, offer sigMsg) (sigMsg, string, error) {
+	wait := answerWaitOf(c)
+	for again := 0; ; again++ {
+		attempt := newAttemptId()
+		offer.Attempt = attempt
+		if err := c.send(offer); err != nil {
+			return sigMsg{}, "", fmt.Errorf("send offer: %w", err)
+		}
+		lg.Debug("offer sent", "attempt", attempt, "again", again, "sdp", offer.SDP)
+
+		wctx, cancel := ctx, func() {}
+		if wait > 0 {
+			wctx, cancel = context.WithTimeout(ctx, wait)
+		}
+		ans, err := recvForAttempt(wctx, c, attempt)
+		cancel()
+		switch {
+		case err == nil:
+			return ans, attempt, nil
+		case ctx.Err() != nil:
+			return sigMsg{}, "", fmt.Errorf("recv answer: %w", ctx.Err())
+		case wait > 0 && wctx.Err() != nil:
+			lg.Warn("no answer to the offer in time, asking again", "attempt", attempt, "wait", wait)
+		default:
+			return sigMsg{}, "", fmt.Errorf("recv answer: %w", err)
+		}
+	}
+}
+
+// recvForAttempt is recvCtx until a message of the given attempt arrives.
+// Anything naming another attempt is ignored: an answer to an offer of
+// ours that is no longer the current one is not an answer.
+//
+// The deadline is checked here, not left to the transport: one that goes
+// on handing over messages without waiting must not keep the exchange
+// spinning past it. (A test stand-in did exactly that, and the exchange
+// span forever, a warning per turn.)
+func recvForAttempt(ctx context.Context, c sigTransport, attempt string) (sigMsg, error) {
+	return awaitAttempt(ctx, c, attempt, true)
+}
+
+// awaitAttempt is recvCtx until a message of the given attempt arrives,
+// skipping the others; with aborts false an abort of that attempt is
+// skipped too. An error ends the wait, the context's included.
+func awaitAttempt(ctx context.Context, c sigTransport, attempt string, aborts bool) (sigMsg, error) {
+	strays := 0
+	for {
+		m, err := c.recvCtx(ctx)
+		if err != nil {
+			return sigMsg{}, err
+		}
+		if m.Attempt == attempt && (aborts || m.Type != "abort") {
+			return m, nil
+		}
+		strays++
+		// The transports keep these back on their own (a stream of one
+		// session; the nostr fan's attempt filter) — so one showing up
+		// here is a peer speaking an older protocol. The first is worth a
+		// warning; a stream of them is not worth a line each.
+		if strays == 1 {
+			lg.Warn("message of another attempt or kind, ignored", "want", attempt, "got", m.Attempt, "type", m.Type)
+		}
+		if err := ctx.Err(); err != nil {
+			return sigMsg{}, err
+		}
+	}
+}
+
+// answerWaitOf is how long the transport wants an offer left unanswered
+// before it is sent again: zero on a transport that serves one offer per
+// connection (ssh) — there is no backlog for the offer to be lost in.
+func answerWaitOf(c sigTransport) time.Duration {
+	if reasking, ok := c.(interface{ answerWait() time.Duration }); ok {
+		return reasking.answerWait()
+	}
+	return 0
 }
 
 // signalResponder is the responder's half for a peer that is already
@@ -248,17 +329,20 @@ func rtpComponentOnly(sdp string) string {
 }
 
 // readyHandshake waits for the peer's ready, bounded: both ICE states are
-// already connected, so a missing ready must not wedge the link. On the
-// nostr transport a stray message for another attempt may still surface —
-// warn and keep waiting rather than failing a connected link.
+// already connected, so a missing ready must not wedge the link. A stray
+// message may still surface — one for another attempt is ignored, an
+// unexpected one is warned about — rather than failing a connected link.
 func readyHandshake(ctx context.Context, c sigTransport, attempt string) error {
 	rctx, cancel := context.WithTimeout(ctx, sigReadyTimeout)
 	defer cancel()
 	for {
-		m, err := c.recvCtx(rctx)
+		// The peer's ready carries our attempt; so does its abort, and
+		// both end the wait here. Anything else is passed over.
+		m, err := awaitAttempt(rctx, c, attempt, true)
 		if err != nil {
 			// Both ICE states are connected; a peer that closed its transport
-			// right after sending ready must not wedge the link.
+			// right after sending ready — or a deadline reached while stray
+			// messages kept coming — must not wedge the link.
 			lg.Warn("peer ready not received; proceeding (ICE is connected)", "err", err)
 			return nil
 		}

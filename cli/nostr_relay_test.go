@@ -1,0 +1,387 @@
+package cli
+
+// The nostr transport end to end, against a relay in process: as much of
+// NIP-01 as the fan uses, so that the backlog rule can be driven where
+// neither `nak` nor the public relays are at hand. A relay hands a new
+// subscriber what it has stored, then EOSE, then whatever is published
+// from then on — that order is what these tests are about.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/nbd-wtf/go-nostr"
+)
+
+type fakeRelay struct {
+	url       string
+	eoses     chan string // subscription ids, as their EOSE goes out
+	published atomic.Int32
+
+	mu    sync.Mutex
+	store []*nostr.Event
+	subs  map[*fakeSub]*fakeConn
+}
+
+// fakeSub is one REQ in force; fakeConn is the websocket it came on.
+type fakeSub struct {
+	id      string
+	filters nostr.Filters
+}
+
+type fakeConn struct {
+	ws   *websocket.Conn
+	wmu  sync.Mutex // a websocket takes one writer at a time
+	subs map[string]*fakeSub
+}
+
+func startRelay(t *testing.T) *fakeRelay {
+	t.Helper()
+	r := &fakeRelay{eoses: make(chan string, 64), subs: map[*fakeSub]*fakeConn{}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { r.serve(req.Context(), w, req) }))
+	t.Cleanup(srv.Close)
+	r.url = "ws" + strings.TrimPrefix(srv.URL, "http")
+	return r
+}
+
+func (r *fakeRelay) serve(ctx context.Context, w http.ResponseWriter, req *http.Request) {
+	c, err := websocket.Accept(w, req, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return
+	}
+	defer c.Close(websocket.StatusNormalClosure, "")
+	conn := &fakeConn{ws: c, subs: map[string]*fakeSub{}}
+	defer func() {
+		r.mu.Lock()
+		for _, sub := range conn.subs {
+			delete(r.subs, sub)
+		}
+		r.mu.Unlock()
+	}()
+	for {
+		typ, data, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+		switch m := nostr.ParseMessage(string(data)).(type) {
+		case *nostr.ReqEnvelope:
+			sub := &fakeSub{id: m.SubscriptionID, filters: m.Filters}
+			r.mu.Lock()
+			for _, ev := range r.store {
+				if m.Filters.Match(ev) {
+					conn.send(ctx, &nostr.EventEnvelope{SubscriptionID: &sub.id, Event: *ev})
+				}
+			}
+			conn.subs[sub.id] = sub
+			r.subs[sub] = conn
+			r.mu.Unlock()
+			eose := nostr.EOSEEnvelope(sub.id)
+			conn.send(ctx, &eose)
+			r.eoses <- sub.id
+		case *nostr.EventEnvelope:
+			ev := m.Event
+			r.mu.Lock()
+			r.store = append(r.store, &ev)
+			for sub, c := range r.subs {
+				if sub.filters.MatchIgnoringTimestampConstraints(&ev) {
+					c.send(ctx, &nostr.EventEnvelope{SubscriptionID: &sub.id, Event: ev})
+				}
+			}
+			r.mu.Unlock()
+			r.published.Add(1)
+			conn.send(ctx, &nostr.OKEnvelope{EventID: ev.ID, OK: true})
+		case *nostr.CloseEnvelope:
+			r.mu.Lock()
+			if sub := conn.subs[string(*m)]; sub != nil {
+				delete(conn.subs, sub.id)
+				delete(r.subs, sub)
+			}
+			r.mu.Unlock()
+		}
+	}
+}
+
+func (c *fakeConn) send(ctx context.Context, env nostr.Envelope) {
+	b, err := json.Marshal(env)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_ = c.ws.Write(ctx, websocket.MessageText, b)
+}
+
+// awaitEOSE waits until n subscriptions have had their backlog sent off.
+func (r *fakeRelay) awaitEOSE(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for i := 0; i < n; i++ {
+		select {
+		case <-r.eoses:
+		case <-deadline:
+			t.Fatalf("only %d of %d subscriptions reached EOSE", i, n)
+		}
+	}
+}
+
+// awaitPublished waits until n events have been published.
+func (r *fakeRelay) awaitPublished(t *testing.T, n int32) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for r.published.Load() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d events published", r.published.Load(), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func fanOver(t *testing.T, sk, peer string, relay *fakeRelay) *nostrFan {
+	t.Helper()
+	f, err := newNostrFan(sk, peer, []string{relay.url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func testIdentities(t *testing.T) (skA, pubA, skB, pubB string) {
+	t.Helper()
+	skA, skB = nostr.GeneratePrivateKey(), nostr.GeneratePrivateKey()
+	pubA, _ = nostr.GetPublicKey(skA)
+	pubB, _ = nostr.GetPublicKey(skB)
+	return
+}
+
+// A live offer goes straight through and is answered and acknowledged
+// both ways; a newer offer after that latches supersede on the responder.
+func TestNostrRelayExchange(t *testing.T) {
+	relay := startRelay(t)
+	skA, pubA, skB, pubB := testIdentities(t)
+	initiator := fanOver(t, skA, pubB, relay)
+	responder := fanOver(t, skB, pubA, relay)
+	relay.awaitEOSE(t, 2)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := initiator.send(sigMsg{Type: "offer", SDP: "o1", Attempt: "a1"}); err != nil {
+		t.Fatalf("send offer: %v", err)
+	}
+	t0 := time.Now()
+	off, err := responder.recvCtx(ctx)
+	if err != nil {
+		t.Fatalf("responder recv: %v", err)
+	}
+	if off.Attempt != "a1" {
+		t.Fatalf("responder got the wrong offer: %+v", off)
+	}
+	if took := time.Since(t0); took > 3*time.Second {
+		t.Fatalf("a live offer took %v to arrive", took)
+	}
+
+	if err := responder.send(sigMsg{Type: "answer", SDP: "ans", Attempt: "a1"}); err != nil {
+		t.Fatalf("send answer: %v", err)
+	}
+	if ans, err := initiator.recvCtx(ctx); err != nil || ans.Type != "answer" || ans.Attempt != "a1" {
+		t.Fatalf("initiator recv answer: %+v %v", ans, err)
+	}
+	if err := initiator.send(sigMsg{Type: "ready", Attempt: "a1"}); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := responder.recvCtx(ctx); err != nil || m.Type != "ready" {
+		t.Fatalf("responder ready: %+v %v", m, err)
+	}
+
+	// A newer offer with nobody reading the responder's channel: the
+	// ingest path latches supersede.
+	if err := initiator.send(sigMsg{Type: "offer", SDP: "o2", Attempt: "a2"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-responder.Superseded():
+	case <-time.After(5 * time.Second):
+		t.Fatal("supersede not latched after a newer offer")
+	}
+}
+
+// Offers that sat on the relay before the responder was listening are
+// drained and not acted upon; the next one, published while it listens,
+// is — at once.
+func TestNostrBacklogDrained(t *testing.T) {
+	relay := startRelay(t)
+	skA, pubA, skB, pubB := testIdentities(t)
+	initiator := fanOver(t, skA, pubB, relay)
+	relay.awaitEOSE(t, 1)
+
+	// Three asks sit on the relay, with nobody to hear them.
+	for i := 0; i < 3; i++ {
+		if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: fmt.Sprintf("buffered-%d", i)}); err != nil {
+			t.Fatalf("send buffered offer: %v", err)
+		}
+	}
+	responder := fanOver(t, skB, pubA, relay)
+	relay.awaitEOSE(t, 1)
+
+	// Not one of them is acted upon.
+	quiet, qcancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer qcancel()
+	if off, err := responder.recvCtx(quiet); err == nil {
+		t.Fatalf("acted upon an offer from before the responder was listening: %+v", off)
+	}
+
+	// The next one is.
+	if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: "live"}); err != nil {
+		t.Fatalf("send live offer: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	off, err := responder.recvCtx(ctx)
+	if err != nil {
+		t.Fatalf("responder recv: %v", err)
+	}
+	if off.Attempt != "live" {
+		t.Fatalf("responder got the wrong offer: %+v", off)
+	}
+	if took := time.Since(t0); took > 2*time.Second {
+		t.Fatalf("a live offer took %v to arrive", took)
+	}
+}
+
+// Publishing leaves nothing behind: a message goes over the connections
+// the fan already holds. (Each publish used to open one per relay and
+// never close it — a websocket and five goroutines a message, for the
+// rest of the process, which asking again multiplies.)
+func TestNostrPublishLeavesNothingBehind(t *testing.T) {
+	relay := startRelay(t)
+	skA, _, skB, pubB := testIdentities(t)
+	_ = skB
+	initiator := fanOver(t, skA, pubB, relay)
+	relay.awaitEOSE(t, 1)
+
+	counted := func() int {
+		time.Sleep(300 * time.Millisecond)
+		runtime.GC()
+		return runtime.NumGoroutine()
+	}
+	const sends = 6
+	if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: "warm-up"}); err != nil {
+		t.Fatal(err)
+	}
+	before := counted()
+	for i := 0; i < sends; i++ {
+		if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: fmt.Sprintf("ask-%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if leaked := counted() - before; leaked >= sends {
+		t.Fatalf("%d goroutines stayed behind after %d publishes", leaked, sends)
+	}
+}
+
+// recordingTransport notes what the exchange sends, and passes the
+// re-asking capability of the transport under it through.
+type recordingTransport struct {
+	sigTransport
+	mu   sync.Mutex
+	sent []sigMsg
+}
+
+func (r *recordingTransport) send(m sigMsg) error {
+	r.mu.Lock()
+	r.sent = append(r.sent, m)
+	r.mu.Unlock()
+	return r.sigTransport.send(m)
+}
+
+func (r *recordingTransport) answerWait() time.Duration {
+	return r.sigTransport.(interface{ answerWait() time.Duration }).answerWait()
+}
+
+func (r *recordingTransport) offers() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, m := range r.sent {
+		if m.Type == "offer" {
+			out = append(out, m.Attempt)
+		}
+	}
+	return out
+}
+
+// The late responder — the case store-and-forward used to cover, under
+// the new rule: the asks that went out before the responder was listening
+// get no answer; the initiator asks again, and that ask brings the link
+// up. Both ends are the real signaling code and a real PeerConnection.
+func TestNostrLateResponder(t *testing.T) {
+	testLog()
+	useRichInterface(t)
+	old := nostrAnswerWait
+	nostrAnswerWait = 300 * time.Millisecond
+	t.Cleanup(func() { nostrAnswerWait = old })
+
+	relay := startRelay(t)
+	skA, pubA, skB, pubB := testIdentities(t)
+	pol := &gatherPolicy{}
+	offerer, err := newPeer(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offerer.release()
+	initiator := &recordingTransport{sigTransport: fanOver(t, skA, pubB, relay)}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	initErr := make(chan error, 1)
+	go func() { initErr <- signalInitiator(ctx, initiator, offerer) }()
+
+	// Two asks are out, with nobody listening yet.
+	relay.awaitPublished(t, 2)
+	responder := fanOver(t, skB, pubA, relay)
+	relay.awaitEOSE(t, 1)
+
+	t0 := time.Now()
+	off, err := recvOffer(ctx, responder)
+	if err != nil {
+		t.Fatalf("responder recv: %v", err)
+	}
+	if took := time.Since(t0); took > 5*time.Second {
+		t.Fatalf("the responder waited %v for an offer", took)
+	}
+	if asks := initiator.offers(); len(asks) < 3 || off.Attempt == asks[0] {
+		t.Fatalf("acted upon a pre-listening ask: got %q of %q", off.Attempt, asks)
+	}
+
+	answerer, err := newPeer(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer answerer.release()
+	if _, err := answerOffer(ctx, responder, off, pol); err != nil {
+		t.Fatalf("answer offer: %v", err)
+	}
+	if err := <-initErr; err != nil {
+		t.Fatalf("initiator: %v", err)
+	}
+	// The answer the initiator took was to its latest ask.
+	if asks := initiator.offers(); off.Attempt != asks[len(asks)-1] {
+		t.Fatalf("answered %q, the initiator's latest ask is %q (asks: %q)", off.Attempt, asks[len(asks)-1], asks)
+	}
+}

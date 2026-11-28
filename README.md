@@ -33,14 +33,23 @@ which authenticates the exchange — the seal inside a wrap is signed by
 the sender's real key, checked on unwrap; no MITM surface, same as SSH.
 Relays never sync with each other, so every message is published to ALL
 configured relays and read from whichever are alive (`--relays`, default:
-curated public pair); duplicates drop by event id, exchanges correlate by
-a random attempt id minted per `up` run. Store-and-forward covers short
-responder downtime (offers carry a 10-minute TTL — a stale offer's ICE
-candidates are dead anyway, the initiator retries with a fresh one). A
-responder coming back online backfills the initiator's whole retry pile
-and answers the newest offer after a short settle window. Exchange
-latency: seconds (measured live: 5.3 s offer→answer through
-relay.damus.io + nos.lol).
+curated public set); duplicates drop by rumor id.
+
+Offers are not store-and-forward. A relay hands a new subscriber its
+stored events, then EOSE, then whatever is published from then on; the
+stored part is a backlog, and a responder drains it without acting on it
+— an offer that went out before it was listening is not answered, whoever
+sent it and however fresh. (The same holds after a relay reconnect.) So
+the initiator asks again: an offer left unanswered for 10 s goes out once
+more under a fresh attempt id, the same candidates, until the session's
+deadline. A responder takes the first live offer at once — there is no
+settle window — and a newer one arriving mid-exchange supersedes the
+zombie. In the other direction, only an answer echoing the current
+attempt id is accepted, and the exchange itself enforces it: an answer or
+an abort naming another attempt is ignored, whoever delivers it. A
+responder that comes up late therefore costs one re-ask (about 10 s), not
+a session's wait — and a responder that restarts no longer answers offers
+whose initiator is long gone.
 
 ## Modes
 

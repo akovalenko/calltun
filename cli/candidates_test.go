@@ -419,7 +419,7 @@ func TestNoCandidatesFailsFast(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = signalInitiator(ctx, stubTransport{}, p)
+	err = signalInitiator(ctx, &stubTransport{}, p)
 	p.release()
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("initiator: want an error mentioning %q, got %v", want, err)
@@ -428,7 +428,7 @@ func TestNoCandidatesFailsFast(t *testing.T) {
 	if p, err = newPeer(nowhere); err != nil {
 		t.Fatal(err)
 	}
-	err = responderExchange(ctx, stubTransport{}, p, goneOffer(t))
+	err = responderExchange(ctx, &stubTransport{}, p, goneOffer(t))
 	p.release()
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("responder: want an error mentioning %q, got %v", want, err)

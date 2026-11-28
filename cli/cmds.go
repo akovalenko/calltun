@@ -332,8 +332,10 @@ func cmdAccept(ctx context.Context, args []string) error {
 			defer xcancel()
 			// A newer offer than the adopted one means the initiator moved
 			// on — abort at once instead of burning the ICE wait on a zombie
-			// exchange; the restart (systemd or --forever) answers the
-			// fresh one.
+			// exchange. The restart (systemd or --forever) does not answer
+			// that newer offer: it was published before the restart, so it
+			// is backlog to the new run; what the new run answers is the
+			// initiator's next ask, which comes within nostrAnswerWait.
 			go func() {
 				select {
 				case <-fan.Superseded():

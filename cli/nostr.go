@@ -11,15 +11,24 @@ package cli
 //
 // Relays never sync events with each other, so every message is published
 // to ALL configured relays and read from whichever are alive; duplicates
-// are dropped by rumor id. Store-and-forward buys short responder
-// downtime: an offer waits on the relays, bounded by offerTTL — ICE
-// candidates in a long-stale offer would be dead anyway.
+// are dropped by rumor id.
+//
+// Nothing stale is acted upon. A relay hands a new subscriber its stored
+// events first, then EOSE, then whatever is published from then on: the
+// stored part is a backlog, and offers in it were published before this
+// side was listening — they are drained and ignored. That is the end of
+// store-and-forward: a responder that was not up when an offer went out
+// answers the initiator's next one, which is why the initiator asks
+// again while unanswered (nostrAnswerWait). What is left is told apart by
+// the attempt id: every offer carries a fresh one, and only messages
+// echoing the current attempt are passed on.
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -45,17 +54,6 @@ const (
 	// backdated wraps get silently filtered out.
 	wrapBackdate = 10*time.Hour + 5*time.Minute
 
-	// offerTTL bounds how old a rumor may be to still be considered:
-	// buffered offers older than this are dropped on ingest.
-	offerTTL = 10 * time.Minute
-
-	// offerSettle: when a responder's subscription backfills several
-	// offers (an initiator's systemd retries pile up on the relays),
-	// debounce — answer the newest after this much quiet since the LAST
-	// offer, capped by offerSettleMax from the first.
-	offerSettle    = 1500 * time.Millisecond
-	offerSettleMax = 4 * time.Second
-
 	// publishStraggler: once one relay has accepted, wait at most this
 	// long for the rest before moving on — a dead relay in the fan must
 	// not add its connect timeout to every publish.
@@ -70,6 +68,14 @@ const (
 	wrapContentMax  = 8192
 	wrapContentWarn = 6000
 )
+
+// nostrAnswerWait is how long an offer waits for its answer before the
+// initiator sends it again under a fresh attempt id. A responder acts only
+// on offers that arrive after it has started listening, so an offer that
+// went out before then — or whose answer was lost — has to be asked again.
+// An exchange normally takes a few seconds through the relays. A variable
+// so the tests can shorten it.
+var nostrAnswerWait = 10 * time.Second
 
 // defaultNostrRelays — curated like the STUN list: free public relays
 // that serve kind 1059 both ways without NIP-42 auth, verified live by
@@ -103,8 +109,8 @@ type fanEvent struct {
 // implements the same send/recvCtx surface as sigConn, so the exchange
 // logic in signal.go runs unmodified over either transport.
 //
-// Correlation between the two async store-and-forward halves is by the
-// sigMsg Attempt field: the fan adopts an attempt id when it delivers an
+// Correlation between the two async halves is by the sigMsg Attempt
+// field: the fan adopts an attempt id when it delivers an
 // offer (responder) or sends one (initiator), and from then on recv only
 // passes messages echoing that attempt — the nostr analogue of "messages
 // on the same ssh stream".
@@ -122,6 +128,9 @@ type nostrFan struct {
 	attempt   string              // "" until adopted; then the only attempt recv passes
 	attemptAt time.Time           // created_at of the adopted offer
 	seen      map[string]struct{} // rumor ids already ingested
+
+	connsMu sync.Mutex
+	conns   map[string]*nostr.Relay // relays whose reader has a live connection
 
 	supersedeOnce sync.Once
 	supersede     chan struct{} // closed when an offer NEWER than the adopted one arrives
@@ -192,6 +201,16 @@ func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 	if err != nil {
 		return time.Since(start), fmt.Errorf("subscribe: %w", err)
 	}
+	// From here the fan publishes over this connection too (send).
+	f.setConn(url, r)
+	defer f.setConn(url, nil)
+	// The relay sends what it has stored, then EOSE, then what gets
+	// published from now on. The stored part is the backlog — offers in
+	// it are not acted upon (ingest) — and every subscription has one,
+	// a reconnect's included: an offer published while this reader was
+	// down arrives the moment the initiator asks again.
+	draining, ignored := true, 0
+	eose := sub.EndOfStoredEvents
 	for {
 		select {
 		case ev, ok := <-sub.Events:
@@ -199,12 +218,21 @@ func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 				return time.Since(start), fmt.Errorf("subscription ended")
 			}
 			lg.Debug("nostr: event from relay", "relay", url, "id", ev.ID)
-			if fe, drop := f.ingest(ev); !drop {
+			fe, drop, backlog := f.ingest(ev, draining)
+			switch {
+			case backlog:
+				ignored++
+			case !drop:
 				select {
 				case f.events <- fe:
 				case <-f.ctx.Done():
 					return time.Since(start), f.ctx.Err()
 				}
+			}
+		case <-eose:
+			eose, draining = nil, false
+			if ignored > 0 {
+				lg.Info("nostr: relay backlog drained, its offers not acted upon", "relay", url, "offers", ignored)
 			}
 		case <-f.ctx.Done():
 			return time.Since(start), f.ctx.Err()
@@ -214,10 +242,12 @@ func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 
 // ingest unwraps a gift wrap and decides whether it enters the channel.
 // Anything not decryptable by us, not from our peer, not our rumor kind,
-// duplicated, stale or unparsable is dropped (debug log) — the fan must
-// never hand the exchange logic anything but a clean, current,
-// peer-authenticated message.
-func (f *nostrFan) ingest(ev *nostr.Event) (fe fanEvent, drop bool) {
+// duplicated or unparsable is dropped (debug log) — the fan must never
+// hand the exchange logic anything but a clean, peer-authenticated
+// message. backlog says the event came out of the relay's stored part:
+// an offer there was published before this side was listening, and is
+// not to be acted upon.
+func (f *nostrFan) ingest(ev *nostr.Event, backlog bool) (fe fanEvent, drop, fromBacklog bool) {
 	decrypt := func(other, ciphertext string) (string, error) {
 		ck, err := nip44.GenerateConversationKey(other, f.sk)
 		if err != nil {
@@ -228,38 +258,41 @@ func (f *nostrFan) ingest(ev *nostr.Event) (fe fanEvent, drop bool) {
 	rumor, err := nip59.GiftUnwrap(*ev, decrypt)
 	if err != nil {
 		lg.Debug("nostr: wrap not for us / bad", "err", err)
-		return fe, true
+		return fe, true, false
 	}
 	if rumor.PubKey != f.peer {
 		lg.Debug("nostr: rumor from non-peer key, dropped", "from", rumor.PubKey)
-		return fe, true
+		return fe, true, false
 	}
 	if rumor.Kind != rumorKindSignal {
 		lg.Debug("nostr: rumor kind is not signaling", "kind", rumor.Kind)
-		return fe, true
-	}
-	f.mu.Lock()
-	if _, dup := f.seen[rumor.ID]; dup {
-		f.mu.Unlock()
-		return fe, true
-	}
-	f.seen[rumor.ID] = struct{}{}
-	f.mu.Unlock()
-	if age := time.Since(rumor.CreatedAt.Time()); age > offerTTL {
-		lg.Debug("nostr: rumor past TTL, dropped", "age", age)
-		return fe, true
+		return fe, true, false
 	}
 	var m sigMsg
 	if err := json.Unmarshal([]byte(rumor.Content), &m); err != nil {
 		lg.Debug("nostr: rumor content not a signaling message", "err", err)
-		return fe, true
+		return fe, true, false
 	}
+	// Drained, and deliberately not remembered as seen: the same offer
+	// coming in real time from another relay of the fan is a live one.
+	if backlog && m.Type == "offer" {
+		lg.Debug("nostr: offer from the relay backlog, not acted upon", "attempt", m.Attempt)
+		return fe, true, true
+	}
+	f.mu.Lock()
+	if _, dup := f.seen[rumor.ID]; dup {
+		f.mu.Unlock()
+		return fe, true, false
+	}
+	f.seen[rumor.ID] = struct{}{}
+	f.mu.Unlock()
 	fe = fanEvent{msg: m, at: rumor.CreatedAt.Time()}
 	// Supersede detection lives here, not in recvEvent: during the ICE
 	// wait nobody reads the channel, so a newer offer must raise the
 	// signal from the reader path. An offer from the peer newer than the
 	// one we adopted means the initiator has moved on — our session is a
-	// zombie; the caller aborts and the restart answers the fresh one.
+	// zombie; the caller aborts, and the restarted daemon serves the
+	// initiator's next one.
 	f.mu.Lock()
 	adopted, adoptedAt := f.attempt, f.attemptAt
 	f.mu.Unlock()
@@ -267,7 +300,7 @@ func (f *nostrFan) ingest(ev *nostr.Event) (fe fanEvent, drop bool) {
 		f.markSuperseded()
 		lg.Warn("nostr: newer offer arrived, session superseded", "attempt", m.Attempt)
 	}
-	return fe, false
+	return fe, false, false
 }
 
 // wrapSignal gift-wraps a signaling message addressed to the peer; the
@@ -328,26 +361,40 @@ func (f *nostrFan) send(m sigMsg) error {
 		f.setAttempt(m.Attempt, nostr.Now().Time())
 	}
 
+	if len(f.relays) == 0 {
+		return fmt.Errorf("nostr: no relays configured")
+	}
 	fanCtx, cancel := context.WithTimeout(context.Background(), publishTimeout)
 	defer cancel()
+	// Published over the connections the readers already hold, one per
+	// relay. A connection is not a thing to open per message: go-nostr
+	// keeps it up until closed, and its Close races with its own writer
+	// goroutine — so opened per message it either leaks (a websocket and
+	// five goroutines each, for the rest of the process: measured) or
+	// trips that race. The readers connect in the background, so the
+	// first message may be ready before any of them is up: wait for one.
+	if err := f.awaitRelay(fanCtx); err != nil {
+		return err
+	}
 	type res struct {
 		url string
 		err error
 	}
 	resCh := make(chan res, len(f.relays))
 	for _, url := range f.relays {
-		go func(url string) {
-			r, err := nostr.RelayConnect(fanCtx, url)
-			if err != nil {
-				resCh <- res{url, fmt.Errorf("connect: %w", err)}
-				return
-			}
+		r := f.conn(url)
+		if r == nil {
+			// That relay's reader is between connections; the rest carry it.
+			resCh <- res{url, errors.New("relay not connected (its reader is reconnecting)")}
+			continue
+		}
+		go func(url string, r *nostr.Relay) {
 			if err := r.Publish(fanCtx, wrap); err != nil {
 				resCh <- res{url, fmt.Errorf("publish: %w", err)}
 				return
 			}
 			resCh <- res{url, nil}
-		}(url)
+		}(url, r)
 	}
 	var lastErr error
 	accepted, done := 0, 0
@@ -385,6 +432,52 @@ func (f *nostrFan) send(m sigMsg) error {
 	return nil
 }
 
+// setConn notes — or, with nil, forgets — the reader's live connection
+// to a relay; send publishes over these.
+func (f *nostrFan) setConn(url string, r *nostr.Relay) {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	if r == nil {
+		delete(f.conns, url)
+		return
+	}
+	if f.conns == nil {
+		f.conns = make(map[string]*nostr.Relay)
+	}
+	f.conns[url] = r
+}
+
+func (f *nostrFan) conn(url string) *nostr.Relay {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	return f.conns[url]
+}
+
+// awaitRelay waits until at least one relay of the fan has a live
+// connection, or for ctx.
+func (f *nostrFan) awaitRelay(ctx context.Context) error {
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		f.connsMu.Lock()
+		connected := len(f.conns)
+		f.connsMu.Unlock()
+		if connected > 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("nostr: no relay connected: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+// answerWait makes the fan a transport the initiator asks again on: an
+// offer of ours that is still unanswered after this long goes out again
+// under a fresh attempt id (signal.go).
+func (f *nostrFan) answerWait() time.Duration { return nostrAnswerWait }
+
 // recvCtx hands the exchange the next relevant message, honoring ctx.
 func (f *nostrFan) recvCtx(ctx context.Context) (sigMsg, error) {
 	fe, err := f.recvEvent(ctx)
@@ -396,11 +489,9 @@ func (f *nostrFan) recvCtx(ctx context.Context) (sigMsg, error) {
 
 // recvEvent implements the fan's correlation policy on the merged event
 // channel:
-//   - before an attempt is adopted (responder side), offers are
-//     debounced — the newest is delivered after a short quiet window
-//     since the LAST offer (capped from the first): a responder coming
-//     back online finds the initiator's whole retry pile on the relays
-//     and must answer the live attempt, not an arbitrary old one;
+//   - with no attempt adopted (responder side), the next live offer is
+//     delivered — at once; among several already queued the newest, since
+//     an initiator that asked again has moved on from the others;
 //   - afterwards, only messages echoing the adopted attempt pass (the
 //     initiator's answer/abort, the responder's ready); an offer NEWER
 //     than the adopted one raises the supersede signal instead — the
@@ -427,50 +518,51 @@ func (f *nostrFan) recvEvent(ctx context.Context) (fanEvent, error) {
 			}
 		}
 	}
-	// Responder awaiting an offer: debounce for the newest.
-	var best *fanEvent
-	settle := time.NewTimer(time.Hour)
-	if !settle.Stop() {
-		<-settle.C
-	}
-	defer settle.Stop()
-	var first time.Time
+	// Responder awaiting an offer. A live one goes to the exchange at
+	// once; if more are already queued behind it, the newest of them goes
+	// instead — an initiator that has asked again has moved on from the
+	// others, and answering those burns an exchange each.
+	var first *fanEvent
 	for {
+		if best := f.newestQueuedOffer(first); best != nil {
+			f.adoptOffer(best)
+			return *best, nil
+		}
 		select {
 		case fe := <-f.events:
 			if fe.msg.Type != "offer" {
 				lg.Debug("nostr: non-offer before any offer, dropped", "type", fe.msg.Type)
 				continue
 			}
-			if best == nil {
-				first = time.Now()
-			} else if time.Since(first) >= offerSettleMax {
-				// cap reached: take this last (newest) one and go
-				if !fe.at.Before(best.at) {
-					best = &fe
-				}
-				f.adoptOffer(best)
-				return *best, nil
-			}
-			// Debounce: restart the quiet window on every offer, so a
-			// live offer arriving right after the backfill is included;
-			// the cap bounds the total wait from the first offer.
-			settle.Reset(offerSettle)
-			// Newest wins, with arrival order breaking same-second ties
-			// (nostr timestamps are second-granular; a later arrival from
-			// the subscription is the later publication).
-			if best == nil || !fe.at.Before(best.at) {
-				best = &fe
-			}
-		case <-settle.C:
-			if best != nil {
-				f.adoptOffer(best)
-				return *best, nil
-			}
+			first = &fe
 		case <-ctx.Done():
 			return fanEvent{}, ctx.Err()
 		case <-f.ctx.Done():
 			return fanEvent{}, fmt.Errorf("nostr fan shut down")
+		}
+	}
+}
+
+// newestQueuedOffer takes every offer already waiting on the channel,
+// besides the one given, and returns the newest; nil when there is none.
+// Non-offers waiting there are dropped. Newest by publication time, with
+// arrival order breaking ties — nostr timestamps are second-granular, and
+// a later arrival is the later publication.
+func (f *nostrFan) newestQueuedOffer(first *fanEvent) *fanEvent {
+	best := first
+	for {
+		var fe fanEvent
+		select {
+		case fe = <-f.events:
+		default:
+			return best
+		}
+		if fe.msg.Type != "offer" {
+			lg.Debug("nostr: non-offer before any offer, dropped", "type", fe.msg.Type)
+			continue
+		}
+		if best == nil || !fe.at.Before(best.at) {
+			best = &fe
 		}
 	}
 }
@@ -487,7 +579,7 @@ func (f *nostrFan) attemptTime() time.Time {
 	return f.attemptAt
 }
 
-// adoptOffer adopts the settled offer's attempt as the current exchange.
+// adoptOffer adopts the offer's attempt as the current exchange.
 func (f *nostrFan) adoptOffer(best *fanEvent) {
 	f.mu.Lock()
 	f.attempt = best.msg.Attempt

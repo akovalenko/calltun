@@ -2,8 +2,9 @@
 # bench-arch-nostr.sh — nostr-signaling e2e on the bench host: the same
 # netns/veth media topology as bench-arch.sh, but the offer/answer rides
 # in NIP-17 gift wraps through a local nak relay (main ns) instead of the
-# ssh forced-command path. Phase 2 exercises store-and-forward: the
-# responder starts AFTER the initiator's offer is already on the relay.
+# ssh forced-command path. Phase 2 exercises the late responder: the
+# initiator's first asks are already on the relay when it starts — a
+# backlog, not to be acted upon — and the link comes up on the next ask.
 # Run as root on the bench host (developed on arch).
 set -euo pipefail
 
@@ -99,20 +100,20 @@ echo "=== phase 1: normal bring-up"
 accept_daemon ""
 sleep 1
 up_daemon ""
-sleep 8
+sleep 14
 
 echo "=== ping ct-a -> ct-b (through the tunnel, both directions traversed):"
 ip netns exec ct-a ping -c 3 -W 2 10.231.1.1 || true
 echo "=== ping ct-b -> ct-a:"
 ip netns exec ct-b ping -c 3 -W 2 10.231.0.1 || true
 
-echo "=== phase 2: store-and-forward — offer first, responder 3s later"
+echo "=== phase 2: late responder — asks first, responder 3s later"
 pkill -x "$(basename "$CALLTUN")" 2>/dev/null || true
 sleep 1
-up_daemon "2"          # the offer waits on the relay, nobody answers yet
+up_daemon "2"          # asks go out; nobody is listening, nothing is answered
 sleep 3
-accept_daemon "2"      # late responder: backfills, answers, ICE connects
-sleep 8
+accept_daemon "2"      # drains the backlog; answers the next ask (due 10s after the previous one)
+sleep 14
 ip netns exec ct-a ping -c 3 -W 2 10.231.1.1 || true
 
 echo "bench done (logs: /root/calltun/*.log)"

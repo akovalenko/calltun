@@ -2,9 +2,10 @@ package cli
 
 // Tests for the nostr signaling transport: the wrap/unwrap/filter path
 // (crypto real, relays faked by direct ingest), the attempt correlation
-// and settle-newest logic (pure channel feeding), and — when a `nak`
-// binary is on PATH — a loopback relay e2e. A live exchange against the
-// curated public relays runs under CALLTUN_NOSTR_LIVE=1 (throwaway keys).
+// and the backlog rule (pure channel feeding). End to end against an
+// in-process relay: nostr_relay_test.go; against a local `nak serve` when
+// that binary is on PATH; against the curated public relays under
+// CALLTUN_NOSTR_LIVE=1 (throwaway keys).
 
 import (
 	"context"
@@ -61,7 +62,7 @@ func feed(t *testing.T, f *nostrFan, sk, peer string, m sigMsg, at time.Time) {
 		t.Fatalf("wrapSignal: %v", err)
 	}
 	ev := wrap
-	fe, drop := f.ingest(&ev)
+	fe, drop, _ := f.ingest(&ev, false)
 	if drop {
 		t.Fatalf("ingest dropped a legitimate message (type %s)", m.Type)
 	}
@@ -76,7 +77,7 @@ func TestNostrWrapRoundtrip(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	// Responder await: settle window runs 1.5s; the newest offer returns.
+	// Responder await: a live offer returns at once.
 	got, err := fb.recvEvent(ctx)
 	if err != nil {
 		t.Fatalf("recvEvent: %v", err)
@@ -99,7 +100,7 @@ func TestNostrIngestFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, drop := fb.ingest(&w); !drop {
+	if _, drop, _ := fb.ingest(&w, false); !drop {
 		t.Fatal("wrap for another recipient was not dropped")
 	}
 
@@ -109,16 +110,30 @@ func TestNostrIngestFilters(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, drop := fb.ingest(&w)
+		_, drop, _ := fb.ingest(&w, false)
 		return drop
 	}
 	if !feedDrop(skEve, fb.pub, sigMsg{Type: "offer", Attempt: "y"}, now) {
 		t.Fatal("offer from a non-peer key was not dropped")
 	}
 
-	// Past the TTL.
-	if !feedDrop(fa.sk, fb.pub, sigMsg{Type: "offer", Attempt: "z"}, now.Add(-offerTTL-time.Minute)) {
-		t.Fatal("stale offer was not dropped")
+	// Out of a relay's backlog — published before this side was
+	// listening: not acted upon.
+	w, err = wrapSignal(fa.sk, fb.pub, sigMsg{Type: "offer", Attempt: "z"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, drop, backlog := fb.ingest(&w, true); !drop || !backlog {
+		t.Fatal("an offer out of the backlog was not drained")
+	}
+	// ...and not remembered as seen: the same rumor coming in real time
+	// from another relay is a live offer.
+	w, err = wrapSignal(fa.sk, fb.pub, sigMsg{Type: "offer", Attempt: "z"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, drop, _ := fb.ingest(&w, false); drop {
+		t.Fatal("a live copy of a drained offer was dropped")
 	}
 
 	// Fresh, from the peer: passes.
@@ -138,8 +153,9 @@ func TestNostrAttemptCorrelation(t *testing.T) {
 	fa, fb := testFan(t)
 	now := time.Now()
 
-	// Responder adopts the newest of two buffered offers and then only
-	// passes messages echoing that attempt.
+	// Responder adopts the newest of two offers already queued (an
+	// initiator that asked again has moved on from the first) and then
+	// only passes messages echoing that attempt.
 	old := sigMsg{Type: "offer", Attempt: "old", SDP: "o1"}
 	new_ := sigMsg{Type: "offer", Attempt: "new", SDP: "o2"}
 	feed(t, fb, fa.sk, fb.pub, old, now.Add(-2*time.Second))
@@ -187,7 +203,7 @@ func TestNostrSupersede(t *testing.T) {
 	fa, fb := testFan(t)
 	now := time.Now()
 
-	// Responder adopts via the settle path.
+	// Responder adopts the first live offer.
 	feed(t, fb, fa.sk, fb.pub, sigMsg{Type: "offer", Attempt: "live", SDP: "o1"}, now)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -213,27 +229,27 @@ func TestNostrSupersede(t *testing.T) {
 	}
 }
 
-// TestNostrSettleDebounce: an offer arriving within the quiet window
-// extends it — the responder answers the newest, not the first.
-func TestNostrSettleDebounce(t *testing.T) {
+// TestNostrLiveOfferAtOnce: a live offer goes to the exchange at once.
+// There is no settle window any more — what used to be waited for is a
+// backlog, and a backlog is drained; an offer that comes later is the
+// supersede signal's business, not a reason to wait.
+func TestNostrLiveOfferAtOnce(t *testing.T) {
 	fa, fb := testFan(t)
 	now := time.Now()
-	feed(t, fb, fa.sk, fb.pub, sigMsg{Type: "offer", Attempt: "first", SDP: "o1"}, now)
-	time.Sleep(800 * time.Millisecond) // inside the 1.5s quiet window
-	feed(t, fb, fa.sk, fb.pub, sigMsg{Type: "offer", Attempt: "second", SDP: "o2"}, now)
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	feed(t, fb, fa.sk, fb.pub, sigMsg{Type: "offer", Attempt: "only", SDP: "o1"}, now)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+
 	t0 := time.Now()
 	got, err := fb.recvEvent(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	elapsed := time.Since(t0)
-	if got.msg.Attempt != "second" {
-		t.Fatalf("debounce did not extend to the newer offer: %+v", got.msg)
+	if took := time.Since(t0); took > 200*time.Millisecond {
+		t.Fatalf("a live offer waited %v", took)
 	}
-	if elapsed < 1400*time.Millisecond {
-		t.Fatalf("quiet window did not restart on the second offer: %v", elapsed)
+	if got.msg.Attempt != "only" {
+		t.Fatalf("wrong offer: %+v", got.msg)
 	}
 }
 
@@ -297,20 +313,16 @@ func TestNostrNakE2E(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	// Two offers, the newer one wins; then answer and ready both ways.
-	if err := fa.send(sigMsg{Type: "offer", SDP: "o-old", Attempt: "a1"}); err != nil {
-		t.Fatalf("send offer1: %v", err)
-	}
-	time.Sleep(300 * time.Millisecond)
-	if err := fa.send(sigMsg{Type: "offer", SDP: "o-new", Attempt: "a2"}); err != nil {
-		t.Fatalf("send offer2: %v", err)
+	// One offer, answered; then ready both ways.
+	if err := fa.send(sigMsg{Type: "offer", SDP: "o1", Attempt: "a1"}); err != nil {
+		t.Fatalf("send offer: %v", err)
 	}
 	off, err := fb.recvCtx(ctx)
 	if err != nil {
 		t.Fatalf("responder recv: %v", err)
 	}
-	if off.Attempt != "a2" {
-		t.Fatalf("responder did not pick the newest offer: %+v", off)
+	if off.Attempt != "a1" {
+		t.Fatalf("responder got the wrong offer: %+v", off)
 	}
 	if err := fb.send(sigMsg{Type: "answer", SDP: "ans", Attempt: off.Attempt}); err != nil {
 		t.Fatalf("send answer: %v", err)
@@ -319,13 +331,13 @@ func TestNostrNakE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initiator recv answer: %v", err)
 	}
-	if ans.Type != "answer" || ans.Attempt != "a2" || ans.SDP != "ans" {
+	if ans.Type != "answer" || ans.Attempt != "a1" || ans.SDP != "ans" {
 		t.Fatalf("bad answer: %+v", ans)
 	}
-	if err := fa.send(sigMsg{Type: "ready", Attempt: "a2"}); err != nil {
+	if err := fa.send(sigMsg{Type: "ready", Attempt: "a1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := fb.send(sigMsg{Type: "ready", Attempt: "a2"}); err != nil {
+	if err := fb.send(sigMsg{Type: "ready", Attempt: "a1"}); err != nil {
 		t.Fatal(err)
 	}
 	if m, err := fb.recvCtx(ctx); err != nil || m.Type != "ready" {

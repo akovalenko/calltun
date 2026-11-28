@@ -34,19 +34,42 @@ func useLoopbackOnly(t *testing.T) {
 }
 
 // stubTransport is a signaling transport whose peer says one fixed thing
-// (or nothing) and is never there for ICE.
-type stubTransport struct{ reply sigMsg }
+// (or nothing) and is never there for ICE. It says it once — under the
+// attempt of the offer it was given, as a real responder echoes it — and
+// is quiet until the deadline after that. (It used to answer with no
+// attempt at all, as often as asked: harmless while any answer was taken,
+// a spin with none ever taken.)
+type stubTransport struct {
+	reply sigMsg
 
-func (s stubTransport) send(sigMsg) error { return nil }
-
-func (s stubTransport) recvCtx(context.Context) (sigMsg, error) {
-	if s.reply.Type != "" {
-		return s.reply, nil
-	}
-	return sigMsg{}, context.DeadlineExceeded
+	mu      sync.Mutex
+	attempt string
+	said    bool
 }
 
-func (s stubTransport) Close() error { return nil }
+func (s *stubTransport) send(m sigMsg) error {
+	if m.Type == "offer" {
+		s.mu.Lock()
+		s.attempt = m.Attempt
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+func (s *stubTransport) recvCtx(ctx context.Context) (sigMsg, error) {
+	s.mu.Lock()
+	m, say := s.reply, !s.said && s.reply.Type != ""
+	s.said = true
+	s.mu.Unlock()
+	if !say {
+		<-ctx.Done()
+		return sigMsg{}, ctx.Err()
+	}
+	m.Attempt = s.attempt
+	return m, nil
+}
+
+func (s *stubTransport) Close() error { return nil }
 
 func mustPeer(t *testing.T) *peer {
 	t.Helper()
@@ -125,7 +148,7 @@ func TestFailedAttemptsReleasePeer(t *testing.T) {
 	// so the baseline below is the steady state.
 	warm := mustPeer(t)
 	wctx, wcancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-	_ = responderExchange(wctx, stubTransport{}, warm, goneOffer(t))
+	_ = responderExchange(wctx, &stubTransport{}, warm, goneOffer(t))
 	wcancel()
 	warm.release()
 	goroutines := func() int {
@@ -138,7 +161,7 @@ func TestFailedAttemptsReleasePeer(t *testing.T) {
 	const attempts = 2
 	for i := 0; i < attempts; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-		_, err := initiatorSession(ctx, &commonFlags{iceWait: "1s"}, stubTransport{reply: goneAnswer(t)}, nil, &gatherPolicy{})
+		_, err := initiatorSession(ctx, &commonFlags{iceWait: "1s"}, &stubTransport{reply: goneAnswer(t)}, nil, &gatherPolicy{})
 		cancel()
 		if err == nil {
 			t.Fatal("initiator: want the session to fail without a live peer")
@@ -146,7 +169,7 @@ func TestFailedAttemptsReleasePeer(t *testing.T) {
 
 		p := mustPeer(t)
 		ctx, cancel = context.WithTimeout(context.Background(), 700*time.Millisecond)
-		err = responderExchange(ctx, stubTransport{}, p, goneOffer(t))
+		err = responderExchange(ctx, &stubTransport{}, p, goneOffer(t))
 		cancel()
 		if err == nil {
 			t.Fatal("responder: want the exchange to fail without a live peer")
