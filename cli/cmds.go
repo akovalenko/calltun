@@ -27,13 +27,13 @@ func cmdUp(ctx context.Context, args []string) error {
 	fs := newFlagSet("up")
 	var c commonFlags
 	var nf nostrFlags
-	var sshAlias, offerCmd, noIf, pinIf string
+	var g gatherFlags
+	var sshAlias, offerCmd string
 	registerCommon(fs, &c)
 	nf.register(fs)
+	g.register(fs)
 	fs.StringVar(&sshAlias, "ssh", "", "ssh destination (alias from ssh_config); xor with a destination in the trailing args")
 	fs.StringVar(&offerCmd, "offer-cmd", "calltun", "remote calltun binary (path or command) for the offer bridge")
-	fs.StringVar(&noIf, "no-if", "", "comma list of interfaces to never gather ICE candidates on (default: --dev)")
-	fs.StringVar(&pinIf, "if", "", "pin ICE candidates to these interfaces ONLY (overrides --no-if)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -49,11 +49,13 @@ func cmdUp(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if pins := pinnedIfaces(pinIf, name); containsStr(pins, name) {
-		return fmt.Errorf("--if must not include the served device %s (media would loop into its own reader)", name)
+	pol, err := g.policy(&c, name)
+	if err != nil {
+		return err
 	}
 	lg.Info("calltun up starting", "link", c.link, "dev", name, "mode", modeName(tap),
-		"ssh", sshAlias, "ssh_extra", len(extraSSH), "nostr", nf.peer != "", "forever", c.forever)
+		"ssh", sshAlias, "ssh_extra", len(extraSSH), "nostr", nf.peer != "", "forever", c.forever,
+		"candidates", pol)
 
 	// One run = attach + transport + exchange + tunnel; --forever reruns
 	// the whole thing on any failure, mirroring the unit's Restart=
@@ -70,7 +72,7 @@ func cmdUp(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		p, err := initiatorSession(ctx, &c, sess, teardown, name, pinIf, excludedIfaces(noIf, name))
+		p, err := initiatorSession(ctx, &c, sess, teardown, pol)
 		if err != nil {
 			return err
 		}
@@ -158,9 +160,8 @@ func openSignaling(c *commonFlags, nf *nostrFlags, sshAlias string, extraSSH []s
 // and the transport torn down. On success the returned peer has a live
 // data plane, needs no signaling anymore, and is the caller's to release
 // once the link is over; on failure it is released here.
-func initiatorSession(ctx context.Context, c *commonFlags, sess sigTransport, teardown func(), dev, pinIf string, excluded []string) (*peer, error) {
-	pins := pinnedIfaces(pinIf, dev)
-	p, err := newPeer(stunServers(c.stun), excluded, pins)
+func initiatorSession(ctx context.Context, c *commonFlags, sess sigTransport, teardown func(), pol *gatherPolicy) (*peer, error) {
+	p, err := newPeer(pol)
 	if err != nil {
 		return nil, err
 	}
@@ -192,11 +193,10 @@ func cmdAccept(ctx context.Context, args []string) error {
 	fs := newFlagSet("accept")
 	var c commonFlags
 	var nf nostrFlags
-	var noIf, pinIf string
+	var g gatherFlags
 	registerCommon(fs, &c)
 	nf.register(fs)
-	fs.StringVar(&noIf, "no-if", "", "comma list of interfaces to never gather ICE candidates on (default: --dev)")
-	fs.StringVar(&pinIf, "if", "", "pin ICE candidates to these interfaces ONLY (overrides --no-if)")
+	g.register(fs)
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -206,11 +206,12 @@ func cmdAccept(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if pins := pinnedIfaces(pinIf, name); containsStr(pins, name) {
-		return fmt.Errorf("--if must not include the served device %s (media would loop into its own reader)", name)
+	pol, err := g.policy(&c, name)
+	if err != nil {
+		return err
 	}
 	lg.Info("calltun accept starting", "link", c.link, "dev", name, "mode", modeName(tap),
-		"nostr", nf.peer != "", "forever", c.forever)
+		"nostr", nf.peer != "", "forever", c.forever, "candidates", pol)
 
 	// One run = attach + one signaling session + tunnel; --forever reruns
 	// it on any failure, the in-process counterpart of the unit's
@@ -223,8 +224,7 @@ func cmdAccept(ctx context.Context, args []string) error {
 		defer dev.Close()
 		lg.Info("device attached", "dev", name)
 
-		pins := pinnedIfaces(pinIf, name)
-		p, err := newPeer(stunServers(c.stun), excludedIfaces(noIf, name), pins)
+		p, err := newPeer(pol)
 		if err != nil {
 			return err
 		}

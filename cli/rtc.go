@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"net"
 	"os"
 	"sync"
 
@@ -38,6 +39,7 @@ const (
 
 type peer struct {
 	pc         *webrtc.PeerConnection
+	pol        *gatherPolicy               // what was gathered under, for logs and errors
 	track      *webrtc.TrackLocalStaticRTP // our outgoing track
 	remote     chan *webrtc.TrackRemote    // first incoming track
 	states     chan webrtc.ICEConnectionState
@@ -58,17 +60,28 @@ func (p *peer) release() {
 }
 
 // settingHook adjusts the SettingEngine after the candidate filters; nil in
-// production. The in-process exit test uses it for loopback-only candidates:
-// the default configuration hides loopback from ICE, and a sandbox has no
-// other interface.
+// production. The in-process tests use it for candidates the sandbox can
+// gather: the default configuration hides loopback from ICE, and that is
+// the only interface a sandbox has.
 var settingHook func(*webrtc.SettingEngine)
 
-// newPeer builds the m=video-only PeerConnection. excludeIfs are interface
-// names never to gather candidates on: the tunnel device(s) this daemon
-// serves, plus anything the operator knows is reachable only THROUGH a
-// tunnel (other links of a mesh) — media sent to such an address is routed
-// into the tunnel and eaten by our own reader.
-func newPeer(stun []string, excludeIfs, pinIfs []string) (*peer, error) {
+// gatherPolicy is what a peer gathers, resolved from the flags by
+// gatherFlags.policy. The filters all apply at once, narrowing the same
+// list of local addresses.
+type gatherPolicy struct {
+	stun               []string // STUN servers to derive srflx from; empty: host only
+	excludeIfs, pinIfs []string // --no-if / --if: interfaces never / only to gather on
+	pinIP              net.IP   // --ip: this address and no other
+	noIPv6             bool     // --no-ipv6
+	noHost             bool     // --no-host
+}
+
+// newPeer builds the m=video-only PeerConnection under pol. The interfaces
+// in pol.excludeIfs are never gathered on: the tunnel device(s) this
+// daemon serves, plus anything the operator knows is reachable only
+// THROUGH a tunnel (other links of a mesh) — media sent to such an
+// address is routed into the tunnel and eaten by our own reader.
+func newPeer(pol *gatherPolicy) (*peer, error) {
 	m := &webrtc.MediaEngine{}
 	vp8 := webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
@@ -102,24 +115,41 @@ func newPeer(stun []string, excludeIfs, pinIfs []string) (*peer, error) {
 	se := webrtc.SettingEngine{}
 	se.LoggerFactory = pionLogger()
 	switch {
-	case len(pinIfs) > 0:
+	case len(pol.pinIfs) > 0:
 		// Allowlist: gather ONLY on these interfaces. The robust inverse
 		// of the exclusion list — with many links on one host (fallback
 		// tunnels) enumerating every dangerous interface is fragile,
 		// while pinning the WAN interface makes media loops impossible
 		// by construction. srflx candidates are still derived from these
 		// sockets, so STUN traversal is unaffected.
-		good := make(map[string]bool, len(pinIfs))
-		for _, n := range pinIfs {
+		good := make(map[string]bool, len(pol.pinIfs))
+		for _, n := range pol.pinIfs {
 			good[n] = true
 		}
 		se.SetInterfaceFilter(func(name string) bool { return good[name] })
-	case len(excludeIfs) > 0:
-		bad := make(map[string]bool, len(excludeIfs))
-		for _, n := range excludeIfs {
+	case len(pol.excludeIfs) > 0:
+		bad := make(map[string]bool, len(pol.excludeIfs))
+		for _, n := range pol.excludeIfs {
 			bad[n] = true
 		}
 		se.SetInterfaceFilter(func(name string) bool { return !bad[name] })
+	}
+	if pol.pinIP != nil {
+		// Address allowlist, under whatever the interface filter left.
+		// Pion consults it for host candidates AND for the local end of
+		// the srflx sockets, so STUN maps this exact address too — not
+		// whichever source the route table would pick for a wildcard
+		// socket.
+		pin := pol.pinIP
+		se.SetIPFilter(func(ip net.IP) bool { return pin.Equal(ip) })
+	}
+	if pol.noIPv6 {
+		// The default network set minus its IPv6 half. Cutting the
+		// family rather than single addresses takes everything that
+		// rides it: no v6 host candidates, no v6 STUN lookups (hence no
+		// v6 srflx), and no pairs against the peer's v6 candidates —
+		// pion pairs within one network type only.
+		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeTCP4})
 	}
 	if settingHook != nil {
 		settingHook(&se)
@@ -131,8 +161,17 @@ func newPeer(stun []string, excludeIfs, pinIfs []string) (*peer, error) {
 	)
 
 	cfg := webrtc.Configuration{}
-	if len(stun) > 0 {
-		cfg.ICEServers = []webrtc.ICEServer{{URLs: stun}}
+	switch {
+	case pol.noHost:
+		// pion's standard no-host policy: the agent skips host gathering
+		// and derives srflx on sockets of its own, per allowed local
+		// address — so it composes with --ip and the interface filters.
+		// It is about what this side offers; the peer's host candidates
+		// are still honored.
+		cfg.ICETransportPolicy = webrtc.ICETransportPolicyNoHost
+		cfg.ICEServers = []webrtc.ICEServer{{URLs: pol.stun}}
+	case len(pol.stun) > 0:
+		cfg.ICEServers = []webrtc.ICEServer{{URLs: pol.stun}}
 	}
 	pc, err := api.NewPeerConnection(cfg)
 	if err != nil {
@@ -154,11 +193,19 @@ func newPeer(stun []string, excludeIfs, pinIfs []string) (*peer, error) {
 
 	p := &peer{
 		pc:         pc,
+		pol:        pol,
 		track:      track,
 		remote:     make(chan *webrtc.TrackRemote, 1),
 		states:     make(chan webrtc.ICEConnectionState, 16),
 		gatherDone: make(chan struct{}),
 	}
+	// What the candidate knobs actually produced, one line each under -v:
+	// the knobs are meant to be read off the candidate list.
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			lg.Debug("local candidate", "candidate", c.ToJSON().Candidate)
+		}
+	})
 	pc.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		select {
 		case p.remote <- t:

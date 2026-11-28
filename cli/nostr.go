@@ -303,19 +303,21 @@ func (f *nostrFan) send(m sigMsg) error {
 	}
 
 	// Gift-wrap size gate, the MTU-gate philosophy at the signaling layer:
-	// a many-interface host gathers a candidate per interface, the SDP
-	// bloats, and the strictest public relays reject oversized encrypted
-	// content outright (purplerelay: 8192 bytes, observed live) — while a
-	// multi-KB "DM" is also a fingerprint among ordinary ones. Fail loudly
-	// with the fix (--if) instead of proceeding fragile; warn earlier.
+	// a host with many addresses gathers a candidate per address — host
+	// ones, plus a srflx one per STUN server once a filter is in play —
+	// the SDP bloats, and the strictest public relays reject oversized
+	// encrypted content outright (purplerelay: 8192 bytes, observed live)
+	// — while a multi-KB "DM" is also a fingerprint among ordinary ones.
+	// Fail loudly with the fix (the candidate knobs) instead of
+	// proceeding fragile; warn earlier.
 	cands := strings.Count(m.SDP, "a=candidate:")
 	if n := len(wrap.Content); n > wrapContentMax {
-		return fmt.Errorf("gift wrap is %d bytes, over the relay limit %d (%s: %d ICE candidates) — pin --if to fewer interfaces",
+		return fmt.Errorf("gift wrap is %d bytes, over the relay limit %d (%s: %d ICE candidate lines) — cut the list: --ip ADDR, --host-only, --no-ipv6, --if",
 			n, wrapContentMax, m.Type, cands)
 	}
 	if n := len(wrap.Content); n > wrapContentWarn {
 		lg.Warn("nostr: large gift wrap", "bytes", n, "candidates", cands,
-			"hint", "pin --if to fewer interfaces to stay small")
+			"hint", "cut the candidate list to stay small: --ip ADDR, --host-only, --no-ipv6, --if")
 	}
 	lg.Debug("nostr: wrap built", "bytes", len(wrap.Content), "candidates", cands, "type", m.Type)
 

@@ -63,13 +63,13 @@ func cmdExit(ctx context.Context, args []string) error {
 	fs := newFlagSet("exit")
 	var c commonFlags
 	var nf nostrFlags
-	var sshAlias, offerCmd, noIf, pinIf, tunnelAddr string
+	var g gatherFlags
+	var sshAlias, offerCmd, tunnelAddr string
 	registerCommon(fs, &c)
 	nf.register(fs)
+	g.register(fs)
 	fs.StringVar(&sshAlias, "ssh", "", "ssh destination (alias from ssh_config); xor with a destination in the trailing args")
 	fs.StringVar(&offerCmd, "offer-cmd", "calltun", "remote calltun binary for the offer bridge")
-	fs.StringVar(&noIf, "no-if", "", "comma list of interfaces to never gather ICE candidates on")
-	fs.StringVar(&pinIf, "if", "", "pin ICE candidates to these interfaces ONLY (overrides --no-if)")
 	fs.StringVar(&tunnelAddr, "tunnel-addr", "", "this side's IP inside the link (e.g. 10.187.52.18); required")
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -85,11 +85,15 @@ func cmdExit(ctx context.Context, args []string) error {
 	if err := checkSignalingFlags(&nf, sshAlias, extraSSH); err != nil {
 		return err
 	}
-	lg.Info("calltun exit starting", "link", c.link, "tunnel-addr", tunnelAddr,
-		"ssh", sshAlias, "ssh_extra", len(extraSSH), "nostr", nf.peer != "", "forever", c.forever)
-
 	// No served device: the empty name only means "nothing to self-exclude".
-	excluded := excludedIfaces(noIf, "")
+	pol, err := g.policy(&c, "")
+	if err != nil {
+		return err
+	}
+	lg.Info("calltun exit starting", "link", c.link, "tunnel-addr", tunnelAddr,
+		"ssh", sshAlias, "ssh_extra", len(extraSSH), "nostr", nf.peer != "", "forever", c.forever,
+		"candidates", pol)
+
 	// One run = transport + exchange + tunnel; --forever reruns it on any
 	// failure, as in up, each time over a fresh netstack.
 	runOnce := func() error {
@@ -97,7 +101,7 @@ func cmdExit(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		return exitSession(ctx, &c, sess, teardown, tunnelAddr, pinIf, excluded)
+		return exitSession(ctx, &c, sess, teardown, tunnelAddr, pol)
 	}
 	if c.forever {
 		return runForever(ctx, runOnce)
@@ -109,7 +113,7 @@ func cmdExit(ctx context.Context, args []string) error {
 // the given transport, then the tunnel until the link dies. Whatever the
 // run created is released on the way out, so runs can follow each other in
 // one process (--forever).
-func exitSession(ctx context.Context, c *commonFlags, sess sigTransport, teardown func(), tunnelAddr, pinIf string, excluded []string) error {
+func exitSession(ctx context.Context, c *commonFlags, sess sigTransport, teardown func(), tunnelAddr string, pol *gatherPolicy) error {
 	dev, err := newExitStack(ctx, tunnelAddr)
 	if err != nil {
 		// The transport is already open: nobody else is left to close it.
@@ -120,7 +124,7 @@ func exitSession(ctx context.Context, c *commonFlags, sess sigTransport, teardow
 		return err
 	}
 	defer dev.Close()
-	p, err := initiatorSession(ctx, c, sess, teardown, "", pinIf, excluded)
+	p, err := initiatorSession(ctx, c, sess, teardown, pol)
 	if err != nil {
 		return err
 	}

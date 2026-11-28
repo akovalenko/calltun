@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -111,11 +112,15 @@ func signalInitiator(ctx context.Context, c sigTransport, p *peer) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	sdp, err := p.signalableSDP()
+	if err != nil {
+		return err
+	}
 	attempt := newAttemptId()
-	if err := c.send(sigMsg{Type: "offer", SDP: p.pc.LocalDescription().SDP, Attempt: attempt}); err != nil {
+	if err := c.send(sigMsg{Type: "offer", SDP: sdp, Attempt: attempt}); err != nil {
 		return fmt.Errorf("send offer: %w", err)
 	}
-	lg.Debug("offer sent", "attempt", attempt, "sdp", p.pc.LocalDescription().SDP)
+	lg.Debug("offer sent", "attempt", attempt, "sdp", sdp)
 
 	ans, err := c.recvCtx(ctx)
 	if err != nil {
@@ -185,10 +190,14 @@ func responderExchange(ctx context.Context, c sigTransport, p *peer, off sigMsg)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	if err := c.send(sigMsg{Type: "answer", SDP: p.pc.LocalDescription().SDP, Attempt: off.Attempt}); err != nil {
+	sdp, err := p.signalableSDP()
+	if err != nil {
+		return sendAbortf(c, off.Attempt, "%s", err)
+	}
+	if err := c.send(sigMsg{Type: "answer", SDP: sdp, Attempt: off.Attempt}); err != nil {
 		return fmt.Errorf("send answer: %w", err)
 	}
-	lg.Debug("answer sent", "attempt", off.Attempt, "sdp", p.pc.LocalDescription().SDP)
+	lg.Debug("answer sent", "attempt", off.Attempt, "sdp", sdp)
 	if err := p.waitConnected(ctx); err != nil {
 		return err
 	}
@@ -196,6 +205,22 @@ func responderExchange(ctx context.Context, c sigTransport, p *peer, off sigMsg)
 		return fmt.Errorf("send ready: %w", err)
 	}
 	return readyHandshake(ctx, c, off.Attempt)
+}
+
+// signalableSDP returns the local description once gathering is over —
+// and refuses one without a single candidate. ICE pairs local candidates
+// with remote ones, so a side that gathered nothing can never connect:
+// sending the description would only burn the whole ICE wait on a link
+// that is dead by construction. That is what a candidate policy matching
+// nothing looks like (--ip not assigned here, --if naming no live
+// interface, --no-host with STUN not answering), so it is named here
+// instead of being left to a timeout.
+func (p *peer) signalableSDP() (string, error) {
+	sdp := p.pc.LocalDescription().SDP
+	if strings.Count(sdp, "a=candidate:") == 0 {
+		return "", fmt.Errorf("no ICE candidates gathered under %q (is the address assigned, the interface up, STUN answering?)", p.pol)
+	}
+	return sdp, nil
 }
 
 // readyHandshake waits for the peer's ready, bounded: both ICE states are

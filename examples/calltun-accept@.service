@@ -28,6 +28,9 @@ RuntimeDirectoryPreserve=yes
 # CALLTUN_NO_IF can list extra interfaces to exclude (comma list);
 # CALLTUN_IF=eth0 pins gathering to specific interfaces (wins) — with
 # several fallback links on one acceptor, pin each side's WAN interface.
+# CALLTUN_IP=203.0.113.7 narrows further, to that address only;
+# CALLTUN_HOST_ONLY=1, CALLTUN_NO_IPV6=1, CALLTUN_NO_HOST=1 cut the
+# candidate list by kind and family (see README).
 EnvironmentFile=-/etc/calltun/%i.env
 ExecStart=/usr/local/bin/calltun accept --link %i --dev %i --mode tun
 # Started only once the carrier is up (we attached):

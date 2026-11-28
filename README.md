@@ -89,6 +89,35 @@ the exclusion list and is the robust choice for hosts running several
 links (fallback tunnels on one acceptor): pinning the WAN interface
 makes media loops through sibling tunnels impossible by construction.
 Pin lists containing the served device are refused at startup.
+
+The rest of the candidate knobs (up/accept/exit; each has a `CALLTUN_*`
+env fallback, and for the three switches any non-empty value means on)
+cut the list finer, and they compose. Every address a host carries costs
+a host candidate — and, as soon as any filter is in play, a srflx
+candidate per STUN server — so over nostr the list is what has to fit a
+relay's gift-wrap limit:
+
+- `--host-only` (env `CALLTUN_HOST_ONLY`) — host candidates and nothing
+  else: no STUN lookup at all. For a host with a public address, where
+  srflx would only restate the host candidate. Same as `--stun none`.
+- `--no-host` (`CALLTUN_NO_HOST`) — the opposite: srflx only, for a NAT'd
+  host whose host candidates are unreachable anyway. Needs STUN; the
+  peer's own host candidates are still honored.
+- `--no-ipv6` (`CALLTUN_NO_IPV6`) — no IPv6 at all: no v6 host or srflx
+  candidates, and no pairing with the peer's v6 ones.
+- `--ip A.B.C.D` (`CALLTUN_IP`) — this address and no other, for host and
+  srflx alike. An interface with several addresses needs this, not `--if`:
+  an interface pin makes pion bind a srflx socket *per address*, so the
+  candidates multiply. Without `--ip` the srflx sockets are wildcard ones
+  and the kernel picks the source address.
+
+A public VM with two IPv4 and two IPv6 addresses on its WAN interface
+gathers 4 host candidates plus 4 srflx per STUN server under `--if`;
+`--host-only --ip A.B.C.D` leaves it with exactly one. Contradictions are
+refused at startup (`--host-only` next to a STUN list, `--no-host` without
+STUN, `--no-ipv6` with a v6 `--ip`), and so is — at gather time, by name —
+a policy that gathers nothing. `-v` lists every candidate gathered; the
+`candidates=` field of the starting line names the policy in effect.
 `--forever` (up/accept/exit) — rerun the session in place on any failure:
 attach to tunnel (exit: a fresh netstack), a fresh signaling exchange each
 time — the units' `Restart=always` without systemd, for manual
@@ -158,6 +187,13 @@ item.
   routed through a tunnel sends the media into that tunnel — on a
   same-host bench always, in a multi-hop mesh whenever the peer is
   reachable via another link. Never gather on tunnel-routed interfaces.
+- **A candidate per address, a srflx per server.** Pion gathers a host
+  candidate for every address of every interface it may use, a srflx
+  candidate for every (address, STUN server) once a filter is set — and
+  writes each of them into the SDP twice (ICE components 1 and 2). One
+  more address on the WAN interface was enough to push a nostr gift wrap
+  past the strictest relay's 8192 bytes. The candidate knobs cut the
+  list; `-v` shows what is left.
 - **Raw fd for /dev/net/tun** (no `os.File`/netpoll), the wireguard-go
   pattern. An early bench run saw `read /dev/net/tun: not pollable` with
   another thread TCGETS2+close on the fd per strace; the os.File canary

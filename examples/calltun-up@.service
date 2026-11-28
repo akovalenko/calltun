@@ -24,6 +24,11 @@ EnvironmentFile=/etc/calltun/%i.env
 #                               candidates on, comma list; --no-if wins)
 # CALLTUN_IF=eth0              (pin gathering to these interfaces ONLY —
 #                               wins over NO_IF; for multi-link hosts)
+# CALLTUN_IP=203.0.113.7       (this address ONLY, host and srflx alike —
+#                               for a WAN interface with several addresses)
+# CALLTUN_HOST_ONLY=1          (host candidates only, no STUN: a public
+#                               address needs nothing else)
+# CALLTUN_NO_IPV6=1 / CALLTUN_NO_HOST=1  (no v6 candidates / srflx only)
 ExecStart=/usr/local/bin/calltun up --link %i --dev %i --mode tun --ssh ${SSH_ALIAS}
 Restart=always
 # on-failure misses our clean SIGTERM exit (0); always keeps the link up

@@ -175,7 +175,7 @@ type peerSide struct {
 }
 
 func startPeerSide(ctx context.Context) (*peerSide, error) {
-	pc, err := newPeer(nil, nil, nil)
+	pc, err := newPeer(&gatherPolicy{})
 	if err != nil {
 		return nil, err
 	}
@@ -248,9 +248,8 @@ func startExitLink(t *testing.T, ctx context.Context) (*peerSide, <-chan error) 
 
 	exitErr := make(chan error, 1)
 	go func() {
-		// The flag defaults as cmdExit would have them (stun none: loopback
-		// candidates only).
-		exitErr <- exitSession(ctx, &commonFlags{stun: "none", iceWait: "30s"}, newSigConn(exitSig), nil, exitAddr, "", nil)
+		// No STUN (host candidates only), as --stun none would give.
+		exitErr <- exitSession(ctx, &commonFlags{iceWait: "30s"}, newSigConn(exitSig), nil, exitAddr, &gatherPolicy{})
 	}()
 	return ps, exitErr
 }

@@ -118,6 +118,9 @@ func usage() {
 
 common flags: --link NAME --dev NAME --mode tun|tap --stun LIST --ice-timeout 30s -v
               --forever (rerun the session in place on failure; systemd-free experiments)
+candidates:   --no-if A,B (never on these interfaces) --if eth0 (only on these)
+              --ip ADDR (only this address) --no-ipv6 --host-only (no STUN)
+              --no-host (srflx only; needs STUN)
 nostr signaling: --nostr (peer npub/hex; replaces --ssh), --nostr-key (our secret),
 --relays (comma list; default: curated public relays). Signaling rides in NIP-17
 gift wraps, so on the wire it is ordinary nostr DM traffic.

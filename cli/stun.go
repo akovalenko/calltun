@@ -9,9 +9,10 @@ import (
 // different ISPs (home RU broadband, murphy, texas NAT): every server in
 // the list answered from all three; google STUN is NOT in the list —
 // selectively blocked from two of them while all other UDP flowed.
-// Ordered by measured latency from the most constrained site; pion
-// gathers srflx from each until one succeeds, so the list doubles as
-// redundancy against per-provider blocking.
+// Ordered by measured latency from the most constrained site. Pion asks
+// every server and keeps a srflx candidate from each one that answers:
+// the list is redundancy against per-provider blocking, and a candidate
+// per server in the SDP (see the candidate knobs in candidates.go).
 var defaultSTUNServers = []string{
 	"stun.cloudflare.com:3478",
 	"stun.nextcloud.com:3478",

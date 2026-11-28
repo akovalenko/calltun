@@ -50,7 +50,7 @@ func (s stubTransport) Close() error { return nil }
 
 func mustPeer(t *testing.T) *peer {
 	t.Helper()
-	p, err := newPeer(nil, nil, nil)
+	p, err := newPeer(&gatherPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestFailedAttemptsReleasePeer(t *testing.T) {
 	const attempts = 2
 	for i := 0; i < attempts; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-		_, err := initiatorSession(ctx, &commonFlags{stun: "none", iceWait: "1s"}, stubTransport{reply: goneAnswer(t)}, nil, "", "", nil)
+		_, err := initiatorSession(ctx, &commonFlags{iceWait: "1s"}, stubTransport{reply: goneAnswer(t)}, nil, &gatherPolicy{})
 		cancel()
 		if err == nil {
 			t.Fatal("initiator: want the session to fail without a live peer")
