@@ -5,7 +5,7 @@ package cli
 // and the backlog rule (pure channel feeding). End to end against an
 // in-process relay: nostr_relay_test.go; against a local `nak serve` when
 // that binary is on PATH; against the curated public relays under
-// CALLTUN_NOSTR_LIVE=1 (throwaway keys).
+// CALLTUN_NOSTR_LIVE=1 (throwaway keys): nostr_live_test.go.
 
 import (
 	"context"
@@ -356,55 +356,5 @@ func TestNostrNakE2E(t *testing.T) {
 	case <-fb.Superseded():
 	case <-time.After(5 * time.Second):
 		t.Fatal("supersede not latched after a newer offer")
-	}
-}
-
-// TestNostrLiveE2E: a full exchange against the real public relays with
-// throwaway keys. Doubles as a relay-health probe; opt-in:
-//
-//	CALLTUN_NOSTR_LIVE=1 go test -run TestNostrLiveE2E
-func TestNostrLiveE2E(t *testing.T) {
-	if os.Getenv("CALLTUN_NOSTR_LIVE") == "" {
-		t.Skip("set CALLTUN_NOSTR_LIVE=1 to run against public relays")
-	}
-	skA := nostr.GeneratePrivateKey()
-	skB := nostr.GeneratePrivateKey()
-	pubA, _ := nostr.GetPublicKey(skA)
-	pubB, _ := nostr.GetPublicKey(skB)
-	relays := splitList(defaultNostrRelays)
-	fa, err := newNostrFan(skA, pubB, relays)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fa.Close()
-	fb, err := newNostrFan(skB, pubA, relays)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fb.Close()
-	time.Sleep(2 * time.Second)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	attempt := newAttemptId()
-	if err := fa.send(sigMsg{Type: "offer", SDP: "live-probe", Attempt: attempt}); err != nil {
-		t.Fatalf("publish offer: %v", err)
-	}
-	off, err := fb.recvCtx(ctx)
-	if err != nil {
-		t.Fatalf("recv offer: %v", err)
-	}
-	if off.Attempt != attempt {
-		t.Fatalf("attempt mismatch: %+v", off)
-	}
-	if err := fb.send(sigMsg{Type: "answer", SDP: "live-answer", Attempt: attempt}); err != nil {
-		t.Fatalf("publish answer: %v", err)
-	}
-	ans, err := fa.recvCtx(ctx)
-	if err != nil {
-		t.Fatalf("recv answer: %v", err)
-	}
-	if ans.SDP != "live-answer" {
-		t.Fatalf("bad answer: %+v", ans)
 	}
 }

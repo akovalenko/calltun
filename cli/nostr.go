@@ -129,9 +129,12 @@ type nostrFan struct {
 	attemptAt time.Time           // created_at of the adopted offer
 	seen      map[string]struct{} // rumor ids already ingested
 
+	// What each relay's reader is doing; send waits on it (awaitRelays).
 	connsMu sync.Mutex
 	conns   map[string]*nostr.Relay // relays whose reader has a live connection
-	dialing map[string]bool         // relays whose reader is establishing one right now
+	states  map[string]readerState  // ... and what the rest are doing
+	tried   map[string]uint64       // per relay: how many nudges had come when its reader last set out
+	nudges  uint64                  // bumped by every nudge
 	retry   chan struct{}           // closed by nudge: every reader waiting out a backoff retries
 
 	supersedeOnce sync.Once
@@ -173,7 +176,7 @@ func (f *nostrFan) reader(url string) {
 			backoff = 2 * time.Second
 		}
 		lg.Warn("nostr relay reader stopped, retrying", "relay", url, "err", err, "backoff", backoff)
-		retry := f.retryChan()
+		retry := f.enterWait(url)
 		select {
 		case <-time.After(backoff):
 		case <-retry: // a message is waiting to go out: try again now
@@ -193,8 +196,8 @@ func (f *nostrFan) reader(url string) {
 // connection lasted and why it ended.
 func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 	start := time.Now()
-	f.setDialing(url, true)
-	defer f.setDialing(url, false)
+	f.readerDialing(url)
+	defer f.readerIdle(url)
 	r, err := nostr.RelayConnect(f.ctx, url)
 	if err != nil {
 		return 0, fmt.Errorf("connect: %w", err)
@@ -209,6 +212,7 @@ func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 		return time.Since(start), fmt.Errorf("subscribe: %w", err)
 	}
 	// From here the fan publishes over this connection too (send).
+	f.readerIdle(url)
 	f.setConn(url, r)
 	defer f.setConn(url, nil)
 	// The relay sends what it has stored, then EOSE, then what gets
@@ -222,7 +226,7 @@ func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 		select {
 		case ev, ok := <-sub.Events:
 			if !ok {
-				return time.Since(start), fmt.Errorf("subscription ended")
+				return time.Since(start), fmt.Errorf("subscription ended: %s", relayTrouble(r))
 			}
 			lg.Debug("nostr: event from relay", "relay", url, "id", ev.ID)
 			fe, drop, backlog := f.ingest(ev, draining)
@@ -237,14 +241,39 @@ func (f *nostrFan) readOnce(url string) (time.Duration, error) {
 				}
 			}
 		case <-eose:
+			// The stored part is over: from here on everything is live.
+			// Logged unconditionally — this line is how one tells a relay
+			// whose events actually arrive from one whose connection is
+			// up but delivers nothing (the EOSE never comes).
 			eose, draining = nil, false
-			if ignored > 0 {
-				lg.Info("nostr: relay backlog drained, its offers not acted upon", "relay", url, "offers", ignored)
-			}
+			lg.Info("nostr: relay listening", "relay", url, "backlog_offers_ignored", ignored)
 		case <-f.ctx.Done():
 			return time.Since(start), f.ctx.Err()
 		}
 	}
+}
+
+// relayTrouble says why a relay's subscription ended, as go-nostr saw
+// it. When the library closes a relay on its own — which only its ping
+// watchdog does, after three pings in a row went unanswered (29s apart,
+// 10s each: 97s after connecting) — its reader stops with a cancelled
+// context or a closed socket and nothing more; any other error is what
+// the network or the relay did.
+func relayTrouble(r *nostr.Relay) string {
+	// The reader sets it just before it unsubscribes us, but when the
+	// watchdog closed the socket the two race: give it a moment to write
+	// the error down.
+	for i := 0; i < 30 && r.ConnectionError == nil; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := r.ConnectionError; err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "context canceled") || strings.Contains(msg, "closed network connection") {
+			return "closed by go-nostr's ping watchdog (three pings unanswered)"
+		}
+		return "read error: " + msg
+	}
+	return "no read error recorded"
 }
 
 // ingest unwraps a gift wrap and decides whether it enters the channel.
@@ -439,6 +468,15 @@ func (f *nostrFan) send(m sigMsg) error {
 	return nil
 }
 
+// readerState is what a relay's reader is doing.
+type readerState int
+
+const (
+	readerIdle    readerState = iota // connected, or not started
+	readerDialing                    // establishing its connection right now
+	readerWaiting                    // waiting out a retry backoff
+)
+
 // setConn notes — or, with nil, forgets — the reader's live connection
 // to a relay; send publishes over these.
 func (f *nostrFan) setConn(url string, r *nostr.Relay) {
@@ -454,31 +492,63 @@ func (f *nostrFan) setConn(url string, r *nostr.Relay) {
 	f.conns[url] = r
 }
 
-// setDialing says whether the reader is establishing its connection to
-// the relay right now — as opposed to waiting out a retry backoff.
-func (f *nostrFan) setDialing(url string, on bool) {
-	f.connsMu.Lock()
-	defer f.connsMu.Unlock()
-	if !on {
-		delete(f.dialing, url)
-		return
-	}
-	if f.dialing == nil {
-		f.dialing = make(map[string]bool)
-	}
-	f.dialing[url] = true
-}
-
 func (f *nostrFan) conn(url string) *nostr.Relay {
 	f.connsMu.Lock()
 	defer f.connsMu.Unlock()
 	return f.conns[url]
 }
 
-func (f *nostrFan) connsCount() (live, dialing int) {
+// readerDialing marks the reader as setting out to connect: from here on
+// it counts as having had its chance for every nudge so far.
+func (f *nostrFan) readerDialing(url string) {
 	f.connsMu.Lock()
 	defer f.connsMu.Unlock()
-	return len(f.conns), len(f.dialing)
+	if f.states == nil {
+		f.states = make(map[string]readerState)
+		f.tried = make(map[string]uint64)
+	}
+	f.states[url] = readerDialing
+	f.tried[url] = f.nudges
+}
+
+func (f *nostrFan) readerIdle(url string) {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	delete(f.states, url)
+}
+
+// enterWait marks the reader as waiting out a backoff and hands it the
+// channel a nudge closes — in one step, so no nudge lands in between.
+func (f *nostrFan) enterWait(url string) chan struct{} {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	if f.states == nil {
+		f.states = make(map[string]readerState)
+		f.tried = make(map[string]uint64)
+	}
+	f.states[url] = readerWaiting
+	if f.retry == nil {
+		f.retry = make(chan struct{})
+	}
+	return f.retry
+}
+
+// fanState counts the relays with a live connection, and those without
+// one whose reader owes a try: dialing, or waiting and not having set
+// out since the last nudge.
+func (f *nostrFan) fanState() (live, pending int) {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	live = len(f.conns)
+	for url, st := range f.states {
+		if _, up := f.conns[url]; up {
+			continue
+		}
+		if st == readerDialing || f.tried[url] < f.nudges {
+			pending++
+		}
+	}
+	return live, pending
 }
 
 // nudge wakes every reader waiting out a retry backoff: there is a
@@ -491,30 +561,23 @@ func (f *nostrFan) nudge() {
 		close(f.retry)
 	}
 	f.retry = make(chan struct{})
-}
-
-func (f *nostrFan) retryChan() chan struct{} {
-	f.connsMu.Lock()
-	defer f.connsMu.Unlock()
-	if f.retry == nil {
-		f.retry = make(chan struct{})
-	}
-	return f.retry
+	f.nudges++
 }
 
 // awaitRelays waits for the fan's connections before a message goes out:
 // first for one relay — there is nothing to publish over until then —
-// then, for the straggler grace, for the rest that are still being
-// established. A relay that stays down must not hold the message back:
-// after the grace the live relays carry it. (Waiting for the first relay
-// alone was not enough either: at a daemon's start the readers are a
-// second or two apart, and the first offer went to one relay of three.)
+// then for the rest for the straggler grace, those still establishing a
+// connection and those just woken up to. A relay that stays down must
+// not hold the message back: after the grace, or once its woken reader
+// has tried and failed, the live relays carry it. (Waiting for the first
+// relay alone was not enough either: at a daemon's start the readers are
+// a second or two apart, and the first offer went to one relay of three.)
 func (f *nostrFan) awaitRelays(ctx context.Context) error {
 	f.nudge()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		if live, _ := f.connsCount(); live > 0 {
+		if live, _ := f.fanState(); live > 0 {
 			break
 		}
 		select {
@@ -526,8 +589,8 @@ func (f *nostrFan) awaitRelays(ctx context.Context) error {
 	grace := time.NewTimer(publishStraggler)
 	defer grace.Stop()
 	for {
-		live, dialing := f.connsCount()
-		if live >= len(f.relays) || dialing == 0 {
+		live, pending := f.fanState()
+		if live >= len(f.relays) || pending == 0 {
 			return nil
 		}
 		select {
