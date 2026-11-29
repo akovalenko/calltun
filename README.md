@@ -175,6 +175,16 @@ inherited to us on exec (`nsm tunfd`, see plans/calltun.md): the daemon
 then lives in the underlay namespace while the device — with its
 addresses and the default route — sits inside another one.
 
+Names are resolved through `--dns SERVERS` (any subcommand; env
+`CALLTUN_DNS`): IP[:port], comma list, used in turn within one exchange — the
+question goes to the first server and, while nothing comes back, to each of
+the others 300 ms apart; the server that answered leads. It reaches every
+name calltun resolves itself: STUN hosts, relay URLs, ssh destinations, the
+dials of an exit. For hosts without /etc/resolv.conf (Android/termux); the
+servers must be IP literals. On a host where netlink is denied (an unrooted
+Android app) the interface list cannot be read; a session there gathers on
+the addresses the routing table picks, as interfaces `route4` and `route6`.
+
 ## Deployment sketch
 
 See `examples/`: two template units (`calltun-up@`, `calltun-accept@`), an
