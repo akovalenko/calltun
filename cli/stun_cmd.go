@@ -12,13 +12,15 @@ import (
 	"math/rand"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // parseSTUNResponse walks the STUN attribute TLVs for XOR-MAPPED-ADDRESS
-// (0x0020) or MAPPED-ADDRESS (0x0001).
-func parseSTUNResponse(msg, cookie []byte) (net.IP, uint16, error) {
+// (0x0020) or MAPPED-ADDRESS (0x0001). mask is the request's magic cookie
+// followed by its transaction ID.
+func parseSTUNResponse(msg, mask []byte) (net.IP, int, error) {
 	if len(msg) < 20 {
 		return nil, 0, fmt.Errorf("short response")
 	}
@@ -30,21 +32,48 @@ func parseSTUNResponse(msg, cookie []byte) (net.IP, uint16, error) {
 			break
 		}
 		v := msg[off+4 : off+4+l]
-		if (attr == 0x0020 || attr == 0x0001) && len(v) >= 8 {
-			port := binary.BigEndian.Uint16(v[2:4])
-			ip := make([]byte, 4)
-			copy(ip, v[4:8])
-			if attr == 0x0020 {
-				port ^= 0x2112
-				for i := range ip {
-					ip[i] ^= cookie[i]
-				}
-			}
-			return net.IP(ip), port, nil
+		if attr == 0x0020 || attr == 0x0001 {
+			return parseMappedAddr(v, mask, attr == 0x0020)
 		}
-		off += 4 + l + (l % 4) // attributes are padded to 4 bytes
+		off += 4 + l + (4-l%4)%4 // attributes are padded to 4 bytes
 	}
 	return nil, 0, fmt.Errorf("no mapped address attribute")
+}
+
+// parseMappedAddr decodes one mapped-address attribute. The family is the
+// attribute's own: over IPv6 the address is 16 bytes, and reading its first
+// four as an IPv4 address reported a phone as "42.0.31.160" — the first four
+// bytes of its IPv6 address. An XOR attribute is unmasked with the cookie
+// alone for IPv4 and with cookie and transaction ID for IPv6.
+func parseMappedAddr(v, mask []byte, xor bool) (net.IP, int, error) {
+	if len(v) < 4 {
+		return nil, 0, fmt.Errorf("short mapped address")
+	}
+	var raw []byte
+	switch v[1] {
+	case 0x01:
+		if len(v) < 8 {
+			return nil, 0, fmt.Errorf("short IPv4 mapped address")
+		}
+		raw = append([]byte(nil), v[4:8]...)
+	case 0x02:
+		if len(v) < 20 {
+			return nil, 0, fmt.Errorf("short IPv6 mapped address")
+		}
+		raw = append([]byte(nil), v[4:20]...)
+	default:
+		return nil, 0, fmt.Errorf("unknown address family %d", v[1])
+	}
+	if xor {
+		if len(mask) < len(raw) {
+			return nil, 0, fmt.Errorf("no transaction id to unmask a %d-byte address", len(raw))
+		}
+		for i := range raw {
+			raw[i] ^= mask[i]
+		}
+		return net.IP(raw), int(binary.BigEndian.Uint16(v[2:4])) ^ 0x2112, nil
+	}
+	return net.IP(raw), int(binary.BigEndian.Uint16(v[2:4])), nil
 }
 
 func cmdStunProbe(ctx context.Context, args []string) error {
@@ -101,12 +130,12 @@ func cmdStunProbe(ctx context.Context, args []string) error {
 				return
 			}
 			r.lat = time.Since(t0)
-			ip, port, perr := parseSTUNResponse(buf[:n], req[4:8])
+			ip, port, perr := parseSTUNResponse(buf[:n], req[4:20])
 			if perr != nil {
 				r.err = perr.Error()
 			} else {
 				r.ok = true
-				r.mapped = fmt.Sprintf("%s:%d", ip, port)
+				r.mapped = net.JoinHostPort(ip.String(), strconv.Itoa(port))
 			}
 			results <- r
 		}(srv)
@@ -178,12 +207,12 @@ func cmdStunProbe(ctx context.Context, args []string) error {
 			fmt.Printf("     %-32s no response\n", srv)
 			continue
 		}
-		ip, port, perr := parseSTUNResponse(buf[:n], req[4:8])
+		ip, port, perr := parseSTUNResponse(buf[:n], req[4:20])
 		if perr != nil {
 			fmt.Printf("     %-32s %s\n", srv, perr)
 			continue
 		}
-		m := fmt.Sprintf("%s:%d", ip, port)
+		m := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 		seen[m] = true
 		fmt.Printf("     %-32s %s\n", srv, m)
 	}
