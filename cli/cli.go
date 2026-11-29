@@ -63,11 +63,39 @@ func Main(args []string) int {
 		return 2
 	}
 
+	// --dns is taken here, before any subcommand parses its own flags: it is
+	// the one option every subcommand has, and the resolver has to be in
+	// place before the first name is resolved.
+	stripped, dnsFlag, fromFlag, err := takeDNS(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "calltun:", err)
+		usage()
+		return 2
+	}
+	args = stripped
+	if len(args) == 0 {
+		usage()
+		return 2
+	}
+	if dnsFlag != "" {
+		addrs, err := dnsAddrs(dnsFlag)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "calltun:", err)
+			usage()
+			return 2
+		}
+		setResolver(addrs)
+		source := dnsEnv
+		if fromFlag {
+			source = "--dns"
+		}
+		lg.Info("names are resolved through the given servers", "dns", strings.Join(addrs, ","), "from", source)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	sub, rest := args[0], args[1:]
-	var err error
 	switch sub {
 	case "up":
 		err = cmdUp(ctx, rest)
@@ -123,6 +151,9 @@ candidates:   --no-if A,B (never on these interfaces) --if eth0 (only on these)
 nostr signaling: --nostr (peer npub/hex; replaces --ssh), --nostr-key (our secret),
 --relays (comma list; default: curated public relays). Signaling rides in NIP-17
 gift wraps, so on the wire it is ordinary nostr DM traffic.
+resolver:      --dns SERVERS (any subcommand; env CALLTUN_DNS): resolve every name
+through these servers — IP[:port], comma list — instead of the system's; for hosts
+without /etc/resolv.conf (Android/termux).
 STUN list: comma-separated host[:port] entries — candidates, not a set to use at once: a
 probe picks the first live one per address family for ICE (a single entry goes as is);
 "none" = host candidates only. Default: the built-in collection.
