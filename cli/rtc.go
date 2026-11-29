@@ -114,6 +114,15 @@ func newPeer(pol *gatherPolicy) (*peer, error) {
 
 	se := webrtc.SettingEngine{}
 	se.LoggerFactory = pionLogger()
+	// Pion lists interfaces over netlink; where that is denied (an unrooted
+	// Android app), the session gathers on the addresses the routes pick.
+	tn, err := transportNetFor()
+	if err != nil {
+		return nil, err
+	}
+	if tn != nil {
+		se.SetNet(tn)
+	}
 	switch {
 	case len(pol.pinIfs) > 0:
 		// Allowlist: gather ONLY on these interfaces. The robust inverse
