@@ -60,6 +60,23 @@ func TestRelayProbeDiesMidway(t *testing.T) {
 	}
 }
 
+// A relay that refuses the wrap itself — it keeps no events of calltun's
+// kind — is reported in its own words, not as one that went quiet.
+func TestRelayProbeRefused(t *testing.T) {
+	relay := startRelay(t)
+	relay.refuseReason = "blocked: we only accept kind 1059 events"
+	res := probeRelay(context.Background(), relay.url, relayProbeTestTimes, relayProbeTestWindow, relayProbeSDP(200))
+	want := "refused the wrap at 200ms: msg: blocked: we only accept kind 1059 events"
+	if res.err == nil || res.err.Error() != want {
+		t.Fatalf("probe came to %v, want %q", res.err, want)
+	}
+	var out bytes.Buffer
+	printRelayProbe(&out, []*relayResult{res}, relayProbeTestTimes, false)
+	if !strings.Contains(out.String(), relay.url+"  "+want) {
+		t.Fatalf("report:\n%s", out.String())
+	}
+}
+
 // The report puts the best relay first, labels the columns with the real
 // probe times, marks what each exchange came to, and hands back a
 // --relays value for each probe time.

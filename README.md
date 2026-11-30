@@ -7,8 +7,8 @@ three deliberate differences:
 
 - **signaling is peer-to-peer over SSH** (possibly via tor — that is just
   an ssh_config alias, calltun knows nothing about tor), **or over nostr**
-  (NIP-17 DMs via a fan of public relays) — no signaling server either
-  way;
+  (ephemeral DMs through a fan of public relays) — no signaling server
+  either way;
 - **no TURN, ever** — the link lives when UDP hole punching works and dies
   (systemd restarts it) when it does not;
 - **media, not data channels**: after the DTLS handshake the wire carries
@@ -26,38 +26,50 @@ travels over SSH, so the DTLS fingerprint arrives without a MITM surface.
 
 `--nostr PEER --nostr-key FILE` on `up`/`accept` (xor with `--ssh`)
 switches signaling to public nostr relays: offer/answer ride inside
-NIP-17 gift wraps (kind 1059), so on the wire they are ordinary nostr DM
-traffic; the inner rumor kind (21124) is visible only to the peer. Both
-sides configure each other's key (`calltun nostr-keygen FILE` mints one),
-which authenticates the exchange — the seal inside a wrap is signed by
-the sender's real key, checked on unwrap; no MITM surface, same as SSH.
-Relays never sync with each other, so every message is published to ALL
-configured relays and read from whichever are alive (`--relays`, default:
-curated public set); duplicates drop by rumor id.
+nostr gift wraps (NIP-59) — the ephemeral ones, kind 21059 — so on the
+wire they are nostr DM traffic; the inner rumor kind (21124) is visible
+only to the peer. Both sides configure each other's key
+(`calltun nostr-keygen FILE` mints one), which authenticates the exchange
+— the seal inside a wrap is signed by the sender's real key, checked on
+unwrap; no MITM surface, same as SSH. Relays never sync with each other,
+so every message is published to ALL configured relays and read from
+whichever are alive (`--relays`, default: curated public set); duplicates
+drop by rumor id.
 
-Offers are not store-and-forward. A relay hands a new subscriber its
-stored events, then EOSE, then whatever is published from then on; the
+The wraps are ephemeral because nothing here is store-and-forward: a
+message is only good while its recipient is listening, and with the
+regular kind (1059) every ask of every session stayed on every relay for
+good. An ephemeral wrap is stamped with the real time — a relay that
+knows the kind takes it only for a minute or so after its timestamp
+(strfry, the software of the three default relays, refuses an older one
+as `ephemeral event expired`), so a clock more than a minute slow leaves
+a daemon unable to publish. strfry keeps an ephemeral event five minutes
+by default rather than not at all, and a relay that knows nothing of the
+kind keeps it like any other; calltun relies on none of it.
+
+Offers are not store-and-forward. A relay hands a new subscriber what it
+has stored, then EOSE, then whatever is published from then on; the
 stored part is a backlog, and a responder drains it without acting on it
 — an offer that went out before it was listening is not answered, whoever
 sent it and however fresh. (The same holds after a relay reconnect.) Only
 the newest stored event is asked for: nothing stored is acted upon, and a
-key that has been asked at for hours has hundreds of wraps waiting on
-every relay — downloading them on each (re)connection kept a responder
-busy before its EOSE, and whatever came in before that was drained as
-backlog, live offers included. So
-the initiator asks again: an offer left unanswered for 10 s goes out once
-more under a fresh attempt id, the same candidates, until the session's
-deadline — and over fresh relay connections: every ask but the first
-drops the initiator's connections and makes new ones, because on a
-network that lets a session to a relay live for a matter of seconds an
-ask over the old ones is a publish that only times out. A responder takes the first live offer at once — there is no
-settle window — and a newer one arriving mid-exchange supersedes the
-zombie. In the other direction, only an answer echoing the current
-attempt id is accepted, and the exchange itself enforces it: an answer or
-an abort naming another attempt is ignored, whoever delivers it. A
-responder that comes up late therefore costs one re-ask (about 10 s), not
-a session's wait — and a responder that restarts no longer answers offers
-whose initiator is long gone.
+key that has been asked at for hours has hundreds of wraps waiting on a
+relay that keeps them — downloading them on each (re)connection kept a
+responder busy before its EOSE, and whatever came in before that was
+drained as backlog, live offers included. So the initiator asks again:
+an offer left unanswered for 10 s goes out once more under a fresh
+attempt id, the same candidates, until the session's deadline — and over
+fresh relay connections: every ask but the first drops the initiator's
+connections and makes new ones, because on a network that lets a session
+to a relay live for a matter of seconds an ask over the old ones is a
+publish that only times out. A responder takes the first live offer at
+once — there is no settle window — and a newer one arriving mid-exchange
+supersedes the zombie. In the other direction, only an answer echoing the
+current attempt id is accepted, and the exchange itself enforces it: an
+answer or an abort naming another attempt is ignored, whoever delivers
+it. A responder that comes up late therefore costs one re-ask (about
+10 s), not a session's wait — and a responder that restarts no longer
+answers offers whose initiator is long gone.
 
 Before trusting a relay from a given network, measure it there:
 

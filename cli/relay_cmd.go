@@ -10,6 +10,10 @@ package cli
 // connection stays up. Observed live from one ISP (2026-11-28): ten
 // seconds of traffic, then nothing in either direction, on every relay
 // of a fan at once. A relay is only as good as its last exchange.
+//
+// A relay that answers the wrap itself with a refusal — it keeps no
+// events of calltun's kind, or the clock of the prober is off — is
+// reported in its own words instead of a row of empty cells.
 
 import (
 	"context"
@@ -243,14 +247,8 @@ func probeRelay(ctx context.Context, url string, times []time.Duration, win time
 	// Subscribed as the fan subscribes. The connections are not closed
 	// at the end: go-nostr's Close is its racy path, and the command
 	// exits with them open.
-	since := nostr.Timestamp(time.Now().Add(-wrapBackdate).Unix())
 	subscribe := func(r *nostr.Relay, pub string) (*nostr.Subscription, error) {
-		return r.Subscribe(ctx, nostr.Filters{{
-			Kinds: []int{nostr.KindGiftWrap},
-			Tags:  nostr.TagMap{"p": []string{pub}},
-			Since: &since,
-			Limit: 1,
-		}})
+		return r.Subscribe(ctx, nostr.Filters{wrapFilter(pub)})
 	}
 	subR, err := subscribe(rR, pubR)
 	if err != nil {
@@ -307,9 +305,18 @@ func probeRelay(ctx context.Context, url string, times []time.Duration, win time
 		by := time.Now().Add(win)
 		pctx, cancel := context.WithDeadline(ctx, by)
 		t0 := time.Now()
-		pr.pubOK = rS.Publish(pctx, wrap) == nil
-		pr.pubTook = time.Since(t0)
+		err = rS.Publish(pctx, wrap)
+		pr.pubOK, pr.pubTook = err == nil, time.Since(t0)
 		cancel()
+		if err != nil && strings.HasPrefix(err.Error(), "msg: ") {
+			// The relay's own answer, as go-nostr marks it, not the
+			// network's silence: it does not take these wraps at all — a
+			// kind it keeps no events of, or a clock that is off. Nothing
+			// further to measure on it.
+			<-ping
+			res.err = fmt.Errorf("refused the wrap at %s: %w", relayProbeLabel(at), err)
+			return res
+		}
 		pr.offerOK, pr.offerTook = nextWrap(subR.Events, by, t0)
 		if pr.offerOK {
 			// The answer, published from the subscriber's own connection

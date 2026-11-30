@@ -9,11 +9,13 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -87,6 +89,50 @@ func TestNostrWrapRoundtrip(t *testing.T) {
 	}
 	if fb.currentAttempt() != offer.Attempt {
 		t.Fatalf("attempt not adopted after offer delivery")
+	}
+}
+
+// The wrap is the ephemeral gift wrap, stamped with the real time: a relay
+// that knows the kind takes an ephemeral event for a minute after its
+// timestamp, and go-nostr's own backdating of up to ten hours would be
+// refused 599 times in 600 (strfry, measured live). The rumor inside keeps
+// its honest time, and the listener asks for that kind.
+func TestNostrWrapIsEphemeral(t *testing.T) {
+	fa, fb := testFan(t)
+	before := time.Now()
+	w, err := wrapSignal(fa.sk, fb.pub, sigMsg{Type: "offer", SDP: "o", Attempt: "e"}, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Kind != wrapKindEphemeral {
+		t.Fatalf("the wrap is kind %d, want the ephemeral gift wrap %d", w.Kind, wrapKindEphemeral)
+	}
+	if age := time.Since(w.CreatedAt.Time()); age < 0 || age > ephemeralMaxAge {
+		t.Fatalf("the wrap is stamped %v old: a relay takes it for only %v", age, ephemeralMaxAge)
+	}
+	// Signed by its one-time key, as a gift wrap is — not by the sender.
+	if w.PubKey == fa.pub {
+		t.Fatal("the wrap names the sender's own key")
+	}
+	fe, drop, _ := fb.ingest(&w, false)
+	if drop || fe.at.Unix() != before.Unix() {
+		t.Fatalf("unwrapped: dropped=%v at=%s, want the rumor of %s", drop, fe.at, before)
+	}
+	f := wrapFilter(fb.pub)
+	if !slices.Equal(f.Kinds, []int{wrapKindEphemeral}) || !slices.Equal(f.Tags["p"], []string{fb.pub}) {
+		t.Fatalf("the listener asks for %+v, want kind %d addressed to it", f, wrapKindEphemeral)
+	}
+}
+
+// send's refusal points at the clock behind a relay's "ephemeral event
+// expired"; any other refusal is the relay's words as they are.
+func TestNostrRefused(t *testing.T) {
+	err := refused("offer", errors.New("publish: msg: invalid: ephemeral event expired"))
+	if !strings.Contains(err.Error(), "ephemeral event expired") || !strings.Contains(err.Error(), "clock") {
+		t.Fatalf("an expired wrap does not point at the clock: %v", err)
+	}
+	if err := refused("offer", errors.New("publish: msg: invalid: event too large")); strings.Contains(err.Error(), "clock") {
+		t.Fatalf("another refusal points at the clock: %v", err)
 	}
 }
 

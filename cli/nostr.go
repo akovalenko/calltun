@@ -1,27 +1,33 @@
 package cli
 
 // nostr.go — the nostr signaling transport: the same sigMsg line-JSON
-// (offer/answer/ready/abort) carried inside NIP-59 gift wraps (kind 1059)
-// across a fan of public relays. On the wire this is indistinguishable
-// from ordinary nostr DM traffic: the gift wrap is the standard carriage,
-// and the inner rumor kind (21124, calltun signaling) is visible only to
-// the configured peer — both sides know each other's key, which also
-// authenticates the exchange (the seal inside a wrap is signed by the
-// sender's real key and checked on unwrap).
+// (offer/answer/ready/abort) carried inside NIP-59 gift wraps across a
+// fan of public relays — the ephemeral ones, kind 21059. A calltun message
+// is only good while its recipient is listening (the initiator asks again
+// rather than lean on what a relay stored), which is what the kind says:
+// the carriage of a nostr DM, for the relay not to keep. With kind 1059
+// every ask of every session stayed on every relay for good. On the wire
+// it is nostr DM traffic all the same; the inner rumor kind (21124,
+// calltun signaling) is visible only to the configured peer — both sides
+// know each other's key, which also authenticates the exchange (the seal
+// inside a wrap is signed by the sender's real key and checked on unwrap).
 //
 // Relays never sync events with each other, so every message is published
 // to ALL configured relays and read from whichever are alive; duplicates
 // are dropped by rumor id.
 //
-// Nothing stale is acted upon. A relay hands a new subscriber its stored
-// events first, then EOSE, then whatever is published from then on: the
-// stored part is a backlog, and offers in it were published before this
-// side was listening — they are drained and ignored. That is the end of
-// store-and-forward: a responder that was not up when an offer went out
-// answers the initiator's next one, which is why the initiator asks
-// again while unanswered (nostrAnswerWait). What is left is told apart by
-// the attempt id: every offer carries a fresh one, and only messages
-// echoing the current attempt are passed on.
+// Nothing stale is acted upon. The kind does not see to that on its own:
+// strfry, the software of every relay in the default list, keeps an
+// ephemeral wrap five minutes by default, and a relay that knows nothing
+// of the kind keeps it for good. So a relay may still hand a new
+// subscriber stored events first, then EOSE, then whatever is published
+// from then on; the stored part is a backlog, and offers in it were
+// published before this side was listening — they are drained and
+// ignored. That is the end of store-and-forward: a responder that was not
+// up when an offer went out answers the initiator's next one, which is
+// why the initiator asks again while unanswered (nostrAnswerWait). What
+// is left is told apart by the attempt id: every offer carries a fresh
+// one, and only messages echoing the current attempt are passed on.
 
 import (
 	"context"
@@ -47,12 +53,13 @@ const (
 	// range works — only the peer ever sees it; it is never published raw.
 	rumorKindSignal = 21124
 
-	// wrapBackdate: go-nostr's gift wrap backdates wraps and seals by
-	// 60s*rand(0..600) — up to 10h (the lib's comment says "6 hours", the
-	// math says 10; trust the math, verified live). The read filter must
-	// reach that far back even for a fresh exchange, or randomly
-	// backdated wraps get silently filtered out.
-	wrapBackdate = 10*time.Hour + 5*time.Minute
+	// wrapKindEphemeral is NIP-59's ephemeral gift wrap: the structure of
+	// kind 1059, for a message only the listeners are to get.
+	wrapKindEphemeral = 21059
+
+	// expiredReply is how strfry refuses an ephemeral event older than it
+	// takes (events.rejectEphemeralEventsOlderThanSeconds, 60 by default).
+	expiredReply = "ephemeral event expired"
 
 	// publishStraggler: once one relay has accepted, wait at most this
 	// long for the rest before moving on — a dead relay in the fan must
@@ -82,6 +89,8 @@ var nostrAnswerWait = 10 * time.Second
 // an empirical probe (read EOSE + publish OK, throwaway keys) on
 // 2026-11-24; relay.damus.io — down (503) that day. Candidates that
 // also passed: nostr.mom, relay.noswhere.com. Override with --relays.
+// All three run strfry, which took and delivered the ephemeral wrap too
+// (2026-11-30).
 const defaultNostrRelays = "wss://relay.primal.net,wss://nos.lol,wss://purplerelay.com"
 
 // nostrFlags carries the nostr transport flags, shared by up and accept.
@@ -238,19 +247,7 @@ func (f *nostrFan) readOnce(ctx context.Context, url string, kick <-chan struct{
 			_ = r.Connection.Close()
 		}
 	}()
-	// Of the relay's stored part only the newest event is asked for.
-	// Nothing stored is acted upon, and a key that has been asked at for
-	// hours has hundreds of wraps waiting — every (re)connection would
-	// download them all before it could hear anything live, and on a
-	// throttled link never get to the EOSE. `limit` bounds the stored
-	// query; what the relay passes on after the EOSE is not limited.
-	since := nostr.Timestamp(time.Now().Add(-wrapBackdate).Unix())
-	sub, err := r.Subscribe(ctx, nostr.Filters{{
-		Kinds: []int{nostr.KindGiftWrap},
-		Tags:  nostr.TagMap{"p": []string{f.pub}},
-		Since: &since,
-		Limit: 1,
-	}})
+	sub, err := r.Subscribe(ctx, nostr.Filters{wrapFilter(f.pub)})
 	if err != nil {
 		return time.Since(start), fmt.Errorf("subscribe: %w", err)
 	}
@@ -259,10 +256,12 @@ func (f *nostrFan) readOnce(ctx context.Context, url string, kick <-chan struct{
 	f.setConn(url, r)
 	defer f.setConn(url, nil)
 	// The relay sends what it has stored, then EOSE, then what gets
-	// published from now on. The stored part is the backlog — offers in
-	// it are not acted upon (ingest) — and every subscription has one,
-	// a reconnect's included: an offer published while this reader was
-	// down arrives the moment the initiator asks again.
+	// published from now on. A relay that keeps ephemeral wraps — strfry
+	// for five minutes, one that knows nothing of the kind for good —
+	// gives every subscription a stored part, a reconnect's included; it
+	// is the backlog, and offers in it are not acted upon (ingest). An
+	// offer published while this reader was down arrives the moment the
+	// initiator asks again.
 	draining, ignored := true, 0
 	eose := sub.EndOfStoredEvents
 	for {
@@ -382,9 +381,13 @@ func (f *nostrFan) ingest(ev *nostr.Event, backlog bool) (fe fanEvent, drop, fro
 	return fe, false, false
 }
 
-// wrapSignal gift-wraps a signaling message addressed to the peer; the
-// rumor carries an honest created_at (NIP-59 backdates only the seal and
-// the wrap). Split out of send for tests.
+// wrapSignal gift-wraps a signaling message addressed to the peer. The
+// rumor carries an honest created_at, and the wrap the real one: a relay
+// that knows the ephemeral kind takes an event only for a minute after
+// its timestamp (strfry, measured live: 30s old taken, 61s old refused),
+// where go-nostr would backdate the wrap by up to ten hours. Backdating
+// is for a store read later, and an ephemeral wrap has none. The seal
+// inside is still backdated. Split out of send for tests.
 func wrapSignal(sk, peer string, m sigMsg, at time.Time) (nostr.Event, error) {
 	content, err := json.Marshal(m)
 	if err != nil {
@@ -404,7 +407,25 @@ func wrapSignal(sk, peer string, m sigMsg, at time.Time) (nostr.Event, error) {
 		return nip44.Encrypt(plaintext, ck)
 	}
 	sign := func(ev *nostr.Event) error { return ev.Sign(sk) }
-	return nip59.GiftWrap(rumor, peer, encrypt, sign, nil)
+	return nip59.GiftWrap(rumor, peer, encrypt, sign, func(w *nostr.Event) {
+		w.Kind = wrapKindEphemeral
+		w.CreatedAt = nostr.Now()
+	})
+}
+
+// wrapFilter is what a listener asks a relay for: the wraps addressed to
+// it, of the stored part one, the newest. Nothing stored is acted upon,
+// and on a relay that keeps ephemeral wraps for good a key that has been
+// asked at for hours has hundreds waiting — every (re)connection would
+// download them all before it could hear anything live, and on a throttled
+// link never get to the EOSE. `limit` bounds the stored query; what the
+// relay passes on after the EOSE is not limited.
+func wrapFilter(pub string) nostr.Filter {
+	return nostr.Filter{
+		Kinds: []int{wrapKindEphemeral},
+		Tags:  nostr.TagMap{"p": []string{pub}},
+		Limit: 1,
+	}
 }
 
 // send wraps and publishes m to every relay; at least one must accept.
@@ -505,10 +526,24 @@ func (f *nostrFan) send(m sigMsg) error {
 		}
 	}
 	if accepted == 0 {
-		return fmt.Errorf("nostr: no relay accepted the %s: %v", m.Type, lastErr)
+		return refused(m.Type, lastErr)
 	}
 	lg.Debug("nostr published", "type", m.Type, "relays_ok", accepted, "of", len(f.relays))
 	return nil
+}
+
+// refused is send's error when no relay took the message. A relay's
+// "ephemeral event expired" gets its cause: the wrap is stamped as it is
+// built, right before the publish, so that is a clock — this host's,
+// behind, or the relay's, ahead.
+func refused(mType string, lastErr error) error {
+	err := fmt.Errorf("nostr: no relay accepted the %s: %v", mType, lastErr)
+	if lastErr != nil && strings.Contains(lastErr.Error(), expiredReply) {
+		hint := "a relay takes an ephemeral wrap for about a minute after its " +
+			"timestamp: check this host's clock"
+		err = fmt.Errorf("%w — %s", err, hint)
+	}
+	return err
 }
 
 // readerState is what a relay's reader is doing.

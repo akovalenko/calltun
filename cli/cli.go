@@ -172,8 +172,8 @@ candidates:      --no-if A,B (never on these interfaces)
 nostr signaling: --nostr (peer npub/hex; replaces --ssh),
                  --nostr-key (our secret),
                  --relays (comma list; default: curated public relays).
-                 Signaling rides in NIP-17 gift wraps, so on the wire it is
-                 ordinary nostr DM traffic.
+                 Signaling rides in ephemeral nostr gift wraps (kind 21059):
+                 the shape of a DM, which the relay is not to keep.
 resolver:        --dns SERVERS (any subcommand; env CALLTUN_DNS): resolve every
                  name through these servers — IP[:port], comma list — instead
                  of the system's; for hosts without /etc/resolv.conf

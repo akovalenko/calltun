@@ -5,6 +5,10 @@ package cli
 // neither `nak` nor the public relays are at hand. A relay hands a new
 // subscriber what it has stored, then EOSE, then whatever is published
 // from then on — that order is what these tests are about.
+//
+// The relay keeps no ephemeral event — unless keepsEphemeral is set, as
+// strfry keeps them five minutes — and, as strfry does, refuses one older
+// than a minute: a backdated wrap would get nowhere here either.
 
 import (
 	"context"
@@ -26,6 +30,10 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 )
 
+// ephemeralMaxAge is how long after its timestamp the fake relay takes an
+// ephemeral event: strfry's events.rejectEphemeralEventsOlderThanSeconds.
+const ephemeralMaxAge = time.Minute
+
 type fakeRelay struct {
 	url         string
 	slowAccept  time.Duration // wait this long before completing the websocket handshake
@@ -35,6 +43,14 @@ type fakeRelay struct {
 	eoses       chan string // subscription ids, as their EOSE goes out
 	published   atomic.Int32
 	sentBacklog atomic.Int32 // stored events handed to subscribers, all REQs together
+
+	// keepsEphemeral: a relay that stores ephemeral events too, for a
+	// while — what strfry does with calltun's wraps.
+	keepsEphemeral bool
+
+	// refuseReason: when set, no event is taken — every EVENT is answered
+	// OK false with it.
+	refuseReason string
 
 	mu    sync.Mutex
 	store []*nostr.Event
@@ -170,8 +186,19 @@ func (r *fakeRelay) serve(ctx context.Context, w http.ResponseWriter, req *http.
 			r.eoses <- sub.id
 		case *nostr.EventEnvelope:
 			ev := m.Event
+			if r.refuseReason != "" {
+				conn.send(ctx, &nostr.OKEnvelope{EventID: ev.ID, OK: false, Reason: r.refuseReason})
+				continue
+			}
+			ephemeral := nostr.IsEphemeralKind(ev.Kind)
+			if ephemeral && time.Since(ev.CreatedAt.Time()) > ephemeralMaxAge {
+				conn.send(ctx, &nostr.OKEnvelope{EventID: ev.ID, OK: false, Reason: "invalid: ephemeral event expired"})
+				continue
+			}
 			r.mu.Lock()
-			r.store = append(r.store, &ev)
+			if !ephemeral || r.keepsEphemeral {
+				r.store = append(r.store, &ev)
+			}
 			for sub, c := range r.subs {
 				if c.expired() {
 					continue
@@ -305,11 +332,12 @@ func TestNostrRelayExchange(t *testing.T) {
 	}
 }
 
-// Offers that sat on the relay before the responder was listening are
-// drained and not acted upon; the next one, published while it listens,
-// is — at once.
+// On a relay that keeps ephemeral wraps — strfry does, for five minutes —
+// offers that sat there before the responder was listening are drained and
+// not acted upon; the next one, published while it listens, is — at once.
 func TestNostrBacklogDrained(t *testing.T) {
 	relay := startRelay(t)
+	relay.keepsEphemeral = true
 	skA, pubA, skB, pubB := testIdentities(t)
 	initiator := fanOver(t, skA, pubB, relay)
 	relay.awaitEOSE(t, 1)
@@ -346,6 +374,63 @@ func TestNostrBacklogDrained(t *testing.T) {
 	}
 	if took := time.Since(t0); took > 2*time.Second {
 		t.Fatalf("a live offer took %v to arrive", took)
+	}
+}
+
+// The relay refuses an ephemeral wrap older than a minute, in the words
+// strfry uses. The fan's are fresh (wrapSignal), so this rule stands
+// behind every exchange test here: backdate them, and they all fail.
+func TestNostrRelayRefusesAStaleWrap(t *testing.T) {
+	relay := startRelay(t)
+	skA, _, _, pubB := testIdentities(t)
+	w, err := wrapSignal(skA, pubB, sigMsg{Type: "offer", SDP: "o", Attempt: "stale"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.CreatedAt -= 120 // what a backdated wrap would arrive as
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	r, err := nostr.RelayConnect(ctx, relay.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = r.Publish(ctx, w)
+	if err == nil || !strings.Contains(err.Error(), "ephemeral event expired") {
+		t.Fatalf("a two-minute-old wrap: %v, want it refused as expired", err)
+	}
+	if got := relay.published.Load(); got != 0 {
+		t.Fatalf("the relay took %d events, want none", got)
+	}
+}
+
+// On a relay that keeps no ephemeral wrap there is nothing to drain: a
+// responder that comes up after asks went out is handed no backlog, only
+// what is published from then on.
+func TestNostrRelayKeepsNothing(t *testing.T) {
+	relay := startRelay(t)
+	skA, pubA, skB, pubB := testIdentities(t)
+	initiator := fanOver(t, skA, pubB, relay)
+	relay.awaitEOSE(t, 1)
+	for i := 0; i < 3; i++ {
+		if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: fmt.Sprintf("gone-%d", i)}); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+	}
+	responder := fanOver(t, skB, pubA, relay)
+	relay.awaitEOSE(t, 1)
+	if got := relay.sentBacklog.Load(); got != 0 {
+		t.Fatalf("the responder was handed %d stored events by a relay that keeps none", got)
+	}
+
+	if err := initiator.send(sigMsg{Type: "offer", SDP: "o", Attempt: "live"}); err != nil {
+		t.Fatalf("send live offer: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	off, err := responder.recvCtx(ctx)
+	if err != nil || off.Attempt != "live" {
+		t.Fatalf("live offer: %+v %v", off, err)
 	}
 }
 
@@ -440,14 +525,16 @@ func TestNostrSendWakesARetryingReader(t *testing.T) {
 	}
 }
 
-// The stored part is not downloaded whole. A key that has been asked
-// at for hours has hundreds of wraps on every relay; fetching them on
-// each (re)connection kept the acceptor busy before its EOSE — for good
-// on a throttled link — and whatever came in before that was drained as
-// backlog, live offers included. One event is asked for, so the EOSE
-// comes at once.
+// The stored part is not downloaded whole. A relay may keep ephemeral
+// wraps — strfry for five minutes, one that knows nothing of the kind for
+// good — and a key that has been asked at for hours has hundreds waiting
+// on such a one; fetching them on each (re)connection kept the acceptor
+// busy before its EOSE — for good on a throttled link — and whatever came
+// in before that was drained as backlog, live offers included. One event
+// is asked for, so the EOSE comes at once.
 func TestNostrBacklogFetchesOnlyTheNewest(t *testing.T) {
 	relay := startRelay(t)
+	relay.keepsEphemeral = true
 	skA, _, skB, pubB := testIdentities(t)
 	initiator := fanOver(t, skA, pubB, relay)
 	relay.awaitEOSE(t, 1)
@@ -549,8 +636,8 @@ func TestNostrReaskRedials(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("the first ask did not arrive")
 	}
-	// The acceptor comes up after that: the first ask is its backlog,
-	// the next one is answered.
+	// The acceptor comes up after that: the first ask went out before it
+	// started, the next one is answered.
 	late := fanOver(t, skR, pubI, relay)
 	defer late.Close()
 	answerer, err := newPeer(pol)
