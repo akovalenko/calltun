@@ -123,7 +123,12 @@ each probe time, as a ready `--relays` value.
   per frame is the two ends together (a router pays one of them), and it
   barely depends on the frame's size, so the ceiling is in frames/s: small
   packets get proportionally fewer bits. Left out: the device's own reads
-  and writes, the NIC driver, the kernel's slow path.
+  and writes, the NIC driver, the kernel's slow path. Measured, 1360-byte
+  frames: a Core i7-10510U moves 56 kframes/s at 23 µs a frame (1 in
+  flight) and 210 kframes/s at 12.5 µs (64 in flight); one Cortex-A55
+  core of an RK3588S (GOMAXPROCS=1) 12 kframes/s at 83 µs and 22
+  kframes/s at 45 µs; four of them 9.5 kframes/s at 158 µs and 41
+  kframes/s at 73 µs.
 - `calltun version` — print the version (set by
   `-ldflags "-X github.com/akovalenko/calltun/cli.Version=..."`).
 
