@@ -133,30 +133,47 @@ func Main(args []string) int {
 	}
 }
 
+// usageWidth is the column count the usage is laid out to fit. The text is
+// wrapped by hand; TestUsageFitsWidth holds it to that.
+const usageWidth = 80
+
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
-  calltun up     --link NAME --ssh ALIAS [--offer-cmd calltun] [flags]  initiator side
-  calltun up     --link NAME --nostr PEER --nostr-key FILE [flags]      initiator side, nostr signaling
-  calltun accept --link NAME [--nostr PEER --nostr-key FILE] [flags]    responder daemon
-  calltun offer  --link NAME                                           sshd-forced bridge
-  calltun nostr-keygen FILE                                            mint a nostr identity, print keys
-  calltun relay-probe [--relays LIST] [--at 1,10,20,30,60] [--window 4s]  measure relays as calltun uses them
+  calltun up --link NAME --ssh ALIAS [--offer-cmd calltun] [flags]
+      initiator side
+  calltun up --link NAME --nostr PEER --nostr-key FILE [flags]
+      initiator side, nostr signaling
+  calltun accept --link NAME [--nostr PEER --nostr-key FILE] [flags]
+      responder daemon
+  calltun offer --link NAME
+      sshd-forced bridge
+  calltun nostr-keygen FILE
+      mint a nostr identity, print keys
+  calltun relay-probe [--relays LIST] [--at 1,10,20,30,60] [--window 4s]
+      measure relays as calltun uses them
   calltun version
 
-common flags: --link NAME --dev NAME --mode tun|tap --stun LIST --ice-timeout 30s -v
-              --forever (rerun the session in place on failure; systemd-free experiments)
-candidates:   --no-if A,B (never on these interfaces) --if eth0 (only on these)
-              --ip ADDR (only this address) --no-ipv6 --host-only (no STUN)
-              --no-host (srflx only; needs STUN)
-nostr signaling: --nostr (peer npub/hex; replaces --ssh), --nostr-key (our secret),
---relays (comma list; default: curated public relays). Signaling rides in NIP-17
-gift wraps, so on the wire it is ordinary nostr DM traffic.
-resolver:      --dns SERVERS (any subcommand; env CALLTUN_DNS): resolve every name
-through these servers — IP[:port], comma list — instead of the system's; for hosts
-without /etc/resolv.conf (Android/termux).
-STUN list: comma-separated host[:port] entries — candidates, not a set to use at once: a
-probe picks the first live one per address family for ICE (a single entry goes as is);
-"none" = host candidates only. Default: the built-in collection.
+common flags:    --link NAME --dev NAME --mode tun|tap --stun LIST
+                 --ice-timeout 30s -v
+                 --forever (rerun the session in place on failure;
+                 systemd-free experiments)
+candidates:      --no-if A,B (never on these interfaces)
+                 --if eth0 (only on these) --ip ADDR (only this address)
+                 --no-ipv6 --host-only (no STUN)
+                 --no-host (srflx only; needs STUN)
+nostr signaling: --nostr (peer npub/hex; replaces --ssh),
+                 --nostr-key (our secret),
+                 --relays (comma list; default: curated public relays).
+                 Signaling rides in NIP-17 gift wraps, so on the wire it is
+                 ordinary nostr DM traffic.
+resolver:        --dns SERVERS (any subcommand; env CALLTUN_DNS): resolve every
+                 name through these servers — IP[:port], comma list — instead
+                 of the system's; for hosts without /etc/resolv.conf
+                 (Android/termux).
+STUN list:       comma-separated host[:port] entries — candidates, not a set
+                 to use at once: a probe picks the first live one per address
+                 family for ICE (a single entry goes as is); "none" = host
+                 candidates only. Default: the built-in collection.
 `)
 }
 
