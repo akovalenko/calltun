@@ -128,7 +128,10 @@ each probe time, as a ready `--relays` value.
   flight) and 210 kframes/s at 12.5 µs (64 in flight); one Cortex-A55
   core of an RK3588S (GOMAXPROCS=1) 12 kframes/s at 83 µs and 22
   kframes/s at 45 µs; four of them 9.5 kframes/s at 158 µs and 41
-  kframes/s at 73 µs.
+  kframes/s at 73 µs; the one MIPS 24Kc core of a 2010 router (680 MHz,
+  soft float, no crypto instructions) 213 frames/s at 3.6 ms and 303
+  frames/s at 2.9 ms — 1.8 and 1.3 ms with 200-byte frames, so most of
+  what it pays is AES-GCM in plain Go.
 - `calltun version` — print the version (set by
   `-ldflags "-X github.com/akovalenko/calltun/cli.Version=..."`).
 
