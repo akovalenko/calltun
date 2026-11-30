@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/pion/interceptor"
@@ -74,6 +75,15 @@ type gatherPolicy struct {
 	pinIP              net.IP   // --ip: this address and no other
 	noIPv6             bool     // --no-ipv6
 	noHost             bool     // --no-host
+	loopback           bool     // the bench: candidates on loopback and nowhere else
+}
+
+// isLoopbackInterface tells the interfaces the bench gathers on: loopback
+// by its names, and the route-picked stand-ins where the real list cannot
+// be read (net.go) -- their address is this host's own, so a packet to it
+// never leaves the host either.
+func isLoopbackInterface(name string) bool {
+	return name == "lo" || name == "lo0" || strings.HasPrefix(name, "route")
 }
 
 // newPeer builds the m=video-only PeerConnection under pol. The interfaces
@@ -124,6 +134,13 @@ func newPeer(pol *gatherPolicy) (*peer, error) {
 		se.SetNet(tn)
 	}
 	switch {
+	case pol.loopback:
+		// Both ends in one process (the bench). The default configuration
+		// hides loopback, and nothing else is wanted: a bench sends nothing
+		// to the network.
+		se.SetIncludeLoopbackCandidate(true)
+		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+		se.SetInterfaceFilter(isLoopbackInterface)
 	case len(pol.pinIfs) > 0:
 		// Allowlist: gather ONLY on these interfaces. The robust inverse
 		// of the exclusion list — with many links on one host (fallback

@@ -109,7 +109,7 @@ func TestNostrKeygenHelpIsNotAFile(t *testing.T) {
 // columns) — is what the top-level usage says of it, row for row.
 func TestHelpMatchesUsage(t *testing.T) {
 	usageText := captureStderr(t, usage)
-	for _, sub := range []string{"up", "accept", "offer", "stun-probe", "relay-probe", "nostr-keygen"} {
+	for _, sub := range []string{"up", "accept", "offer", "stun-probe", "relay-probe", "nostr-keygen", "bench"} {
 		helpMatchesUsage(t, usageText, sub)
 	}
 }

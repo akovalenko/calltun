@@ -113,6 +113,17 @@ each probe time, as a ready `--relays` value.
   (crash-only: a new link is a fresh unit run).
 - `calltun offer --link NAME` — a dumb stdio bridge run by sshd (forced
   command) between the ssh session and the accept daemon's socket.
+- `calltun bench [--size 1360] [--in-flight 1,64] [--duration 2s]` — the
+  data path against itself: both ends of a link in one process, over
+  loopback, the tunnel device in memory. No root, no TUN device, nothing
+  leaves the host — the number that compares one machine with another. One
+  row per in-flight value — frames the sender may have outstanding: 1 is a
+  link the network limits, more is the sender working the receiver as hard
+  as it goes — with frames/s, Mbit/s, CPU per frame and cores busy. CPU
+  per frame is the two ends together (a router pays one of them), and it
+  barely depends on the frame's size, so the ceiling is in frames/s: small
+  packets get proportionally fewer bits. Left out: the device's own reads
+  and writes, the NIC driver, the kernel's slow path.
 - `calltun version` — print the version (set by
   `-ldflags "-X github.com/akovalenko/calltun/cli.Version=..."`).
 

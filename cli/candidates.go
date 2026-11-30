@@ -111,6 +111,9 @@ func flagOrEnv(flagVal, env string) string {
 // as it takes effect: an interface pin supersedes the exclusion list.
 func (p *gatherPolicy) String() string {
 	var parts []string
+	if p.loopback {
+		parts = append(parts, "loopback")
+	}
 	if len(p.pinIfs) > 0 {
 		parts = append(parts, "if="+strings.Join(p.pinIfs, ","))
 	} else if len(p.excludeIfs) > 0 {

@@ -42,9 +42,15 @@ const (
 // Version is set by the build (-ldflags "-X ...cli.Version=...").
 var Version = "dev"
 
-// lg is the process logger; Main installs it before dispatching, subcommands
-// re-install it once their flags say how verbose to be (initLog).
+// lg is the process logger. Main installs it before dispatching, and only
+// once: what a subcommand's flags say after that is how verbose it logs
+// (initLog sets the level), not which logger — pion callbacks of sessions
+// past go on reading lg, and a re-assignment under them is a data race.
 var lg *slog.Logger
+
+// logLevel is the level lg logs at: a LevelVar, so that the level can be
+// turned down or up in place, under those same readers.
+var logLevel slog.LevelVar
 
 // errHelp is what parseFlags returns for -h.
 var errHelp = errors.New("help requested")
@@ -112,6 +118,8 @@ func Main(args []string) int {
 		err = cmdRelayProbe(ctx, rest)
 	case "nostr-keygen":
 		err = cmdNostrKeygen(ctx, rest)
+	case "bench":
+		err = cmdBench(ctx, rest)
 	case "version", "-version", "--version":
 		fmt.Fprintln(os.Stdout, "calltun", Version)
 		return 0
@@ -159,6 +167,8 @@ func usage() {
       mint a nostr identity, print its public key
   calltun relay-probe [--relays LIST] [--at 1,10,20,30,60] [--window 4s]
       measure relays as calltun uses them
+  calltun bench [--size 1360] [--in-flight 1,64] [--duration 2s]
+      the data path against itself, over loopback
   calltun version
 
 common flags:    --link NAME --dev NAME --mode tun|tap --stun LIST
@@ -293,12 +303,18 @@ func registerCommon(fs *flag.FlagSet, c *commonFlags) {
 	fs.BoolVar(&c.forever, "forever", false, "rerun the session in place on any failure (systemd Restart=always without systemd; for experiments)")
 }
 
+// initLog sets how verbose the process logs: debug with verbose or
+// CALLTUN_VERBOSE, info otherwise. The logger itself is made here only if
+// there is none yet (see lg).
 func initLog(verbose bool) {
 	lvl := slog.LevelInfo
 	if verbose || os.Getenv("CALLTUN_VERBOSE") != "" {
 		lvl = slog.LevelDebug
 	}
-	lg = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
+	logLevel.Set(lvl)
+	if lg == nil {
+		lg = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: &logLevel}))
+	}
 }
 
 // resolveDevice maps --dev/--mode into a device name and TAP-or-not. The
