@@ -77,7 +77,7 @@ func parseMappedAddr(v, mask []byte, xor bool) (net.IP, int, error) {
 }
 
 func cmdStunProbe(ctx context.Context, args []string) error {
-	fs := newFlagSet("stun-probe")
+	fs := newFlagSet("stun-probe", "[--stun LIST]")
 	var c commonFlags
 	registerCommon(fs, &c) // brings --stun; extra servers go there
 	if err := parseFlags(fs, args); err != nil {

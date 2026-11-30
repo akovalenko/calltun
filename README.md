@@ -29,12 +29,13 @@ switches signaling to public nostr relays: offer/answer ride inside
 nostr gift wraps (NIP-59) — the ephemeral ones, kind 21059 — so on the
 wire they are nostr DM traffic; the inner rumor kind (21124) is visible
 only to the peer. Both sides configure each other's key
-(`calltun nostr-keygen FILE` mints one), which authenticates the exchange
-— the seal inside a wrap is signed by the sender's real key, checked on
-unwrap; no MITM surface, same as SSH. Relays never sync with each other,
-so every message is published to ALL configured relays and read from
-whichever are alive (`--relays`, default: curated public set); duplicates
-drop by rumor id.
+(`calltun nostr-keygen FILE` mints one: the secret key goes to the file,
+and its public key, an npub, is printed — the value for the other side's
+`--nostr`), which authenticates the exchange — the seal inside a wrap is
+signed by the sender's real key, checked on unwrap; no MITM surface, same
+as SSH. Relays never sync with each other, so every message is published
+to ALL configured relays and read from whichever are alive (`--relays`,
+default: curated public set); duplicates drop by rumor id.
 
 The wraps are ephemeral because nothing here is store-and-forward: a
 message is only good while its recipient is listening, and with the
@@ -118,6 +119,7 @@ each probe time, as a ready `--relays` value.
 The command line lives in package `cli`: `cli.Main(args)` takes the
 arguments without `argv[0]` and returns the exit status, so a multi-call
 binary can embed calltun as an applet (no `os.Exit`, no `flag.CommandLine`).
+Every subcommand takes `-h`: its usage, then its flags.
 
 Common flags: `--dev` (default `--link`), `--mode tun|tap` (default by
 device-name prefix), `--stun LIST`, `--ice-timeout`, `-v`.

@@ -60,7 +60,8 @@ var exitDial = func(network, addr string) (net.Conn, error) {
 }
 
 func cmdExit(ctx context.Context, args []string) error {
-	fs := newFlagSet("exit")
+	fs := newFlagSet("exit", `--link NAME --tunnel-addr ADDR --ssh ALIAS [flags]
+       calltun exit --tunnel-addr ADDR --nostr PEER --nostr-key FILE [flags]`)
 	var c commonFlags
 	var nf nostrFlags
 	var g gatherFlags

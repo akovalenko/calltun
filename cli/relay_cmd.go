@@ -116,7 +116,7 @@ func (r *relayResult) verdict() string {
 }
 
 func cmdRelayProbe(ctx context.Context, args []string) error {
-	fs := newFlagSet("relay-probe")
+	fs := newFlagSet("relay-probe", "[--relays LIST] [--at 1,10,20,30,60] [--window 4s]")
 	var relays, at, window, size string
 	var verbose bool
 	fs.StringVar(&relays, "relays", defaultNostrRelays, "comma list of relay URLs to probe")

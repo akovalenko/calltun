@@ -24,7 +24,8 @@ const (
 )
 
 func cmdUp(ctx context.Context, args []string) error {
-	fs := newFlagSet("up")
+	fs := newFlagSet("up", `--link NAME --ssh ALIAS [--offer-cmd calltun] [flags]
+       calltun up --link NAME --nostr PEER --nostr-key FILE [flags]`)
 	var c commonFlags
 	var nf nostrFlags
 	var g gatherFlags
@@ -272,7 +273,7 @@ func serveOneAccept(ctx context.Context, ln net.Listener, pol *gatherPolicy, exc
 }
 
 func cmdAccept(ctx context.Context, args []string) error {
-	fs := newFlagSet("accept")
+	fs := newFlagSet("accept", "--link NAME [--nostr PEER --nostr-key FILE] [flags]")
 	var c commonFlags
 	var nf nostrFlags
 	var g gatherFlags
@@ -407,7 +408,7 @@ func runForever(ctx context.Context, fn func() error) error {
 }
 
 func cmdOffer(ctx context.Context, args []string) error {
-	fs := newFlagSet("offer")
+	fs := newFlagSet("offer", "--link NAME")
 	var link string
 	fs.StringVar(&link, "link", "", "link name (must match the accept daemon)")
 	if err := parseFlags(fs, args); err != nil {
@@ -449,11 +450,29 @@ func cmdOffer(ctx context.Context, args []string) error {
 	}
 }
 
-// newFlagSet builds a subcommand's FlagSet. ContinueOnError: a library must
-// not exit the process from below, so parseFlags turns -h and bad flags into
-// values Main can return.
-func newFlagSet(name string) *flag.FlagSet {
-	return flag.NewFlagSet("calltun "+name, flag.ContinueOnError)
+// newFlagSet builds a subcommand's FlagSet. help is what -h prints after
+// "usage: calltun NAME": the synopsis — the row the top-level usage gives
+// it, to the letter (TestHelpMatchesUsage) — and whatever else the
+// subcommand has to say for itself, a line at a time; its flags follow.
+// ContinueOnError: a library must not exit the process from below, so
+// parseFlags turns -h and bad flags into values Main can return.
+func newFlagSet(name, help string) *flag.FlagSet {
+	fs := flag.NewFlagSet("calltun "+name, flag.ContinueOnError)
+	fs.Usage = func() {
+		out := fs.Output()
+		head := "usage: calltun " + name
+		if help != "" {
+			head += " " + help
+		}
+		fmt.Fprintln(out, head)
+		defined := 0
+		fs.VisitAll(func(*flag.Flag) { defined++ })
+		if defined > 0 {
+			fmt.Fprintln(out)
+			printDefaults(out, fs)
+		}
+	}
+	return fs
 }
 
 func modeName(tap bool) string {

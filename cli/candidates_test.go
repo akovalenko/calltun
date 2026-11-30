@@ -37,7 +37,7 @@ func resolveGather(t *testing.T, args []string, env map[string]string, dev strin
 	for k, v := range env {
 		t.Setenv(k, v)
 	}
-	fs := newFlagSet("t")
+	fs := newFlagSet("t", "")
 	var c commonFlags
 	registerCommon(fs, &c)
 	var g gatherFlags

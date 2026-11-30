@@ -954,27 +954,54 @@ func nostrTransport(nf *nostrFlags) (*nostrFan, error) {
 	return fan, nil
 }
 
-// cmdNostrKeygen mints a nostr identity for a link endpoint: writes the
-// secret (hex, 0600) to the given path and prints npub/nsec.
+// cmdNostrKeygen mints a nostr identity for a link endpoint: the secret
+// key goes to FILE (hex, one line, 0600), and the public key is printed, as
+// an npub — the value for the peer's --nostr, and the only thing on stdout.
 func cmdNostrKeygen(ctx context.Context, args []string) error {
-	if len(args) != 1 || args[0] == "" {
-		return fmt.Errorf("usage: calltun nostr-keygen <keyfile>")
-	}
-	path := args[0]
-	if _, err := os.Stat(path); err == nil {
-		return fmt.Errorf("%s already exists", path)
-	}
-	sk := nostr.GeneratePrivateKey()
-	if err := os.WriteFile(path, []byte(sk+"\n"), 0o600); err != nil {
+	fs := newFlagSet("nostr-keygen", `FILE
+
+Mint a nostr identity for a link endpoint: the secret key goes to FILE
+(hex, one line, 0600; FILE must not exist yet), and the public key is
+printed, as an npub — the value for the other side's --nostr, and the
+only thing on stdout.`)
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	if fs.NArg() != 1 || fs.Arg(0) == "" {
+		return fmt.Errorf("usage: calltun nostr-keygen FILE")
+	}
+	sk := nostr.GeneratePrivateKey()
 	pub, err := nostr.GetPublicKey(sk)
 	if err != nil {
 		return err
 	}
-	npub, _ := nip19.EncodePublicKey(pub)
-	nsec, _ := nip19.EncodePrivateKey(sk)
-	fmt.Printf("secret: %s\n", nsec)
-	fmt.Printf("pub:   %s (%s)\n", npub, pub)
+	npub, err := nip19.EncodePublicKey(pub)
+	if err != nil {
+		return err
+	}
+	if err := writeKeyFile(fs.Arg(0), sk); err != nil {
+		return err
+	}
+	fmt.Println(npub)
 	return nil
+}
+
+// writeKeyFile writes the secret key to a file of its own — and to no
+// other: one that is already there is left as it is (its key may be the
+// one the peer is configured with), and a dangling symlink under the name
+// is not written through.
+func writeKeyFile(path, sk string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("%s already exists", path)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(sk + "\n"); err != nil {
+		f.Close()
+		os.Remove(path) // not half a key file
+		return err
+	}
+	return f.Close()
 }

@@ -37,16 +37,20 @@ func TestUsageFitsWidth(t *testing.T) {
 	}
 }
 
-// -h of every subcommand: no line past usageWidth. With flag.PrintDefaults
-// the --stun description ran to 132 columns. (exit parses its flags only in
-// the userspace build; in the other it prints nothing here.)
-func TestDefaultsFitWidth(t *testing.T) {
-	for _, sub := range []string{"up", "accept", "offer", "exit", "stun-probe", "relay-probe"} {
-		_, out := runMain(t, sub, "-h")
-		for i, line := range strings.Split(out, "\n") {
-			if n := columns(line); n > usageWidth {
-				t.Errorf("calltun %s -h, line %d: %d columns: %q", sub, i+1, n, line)
-			}
+// columns counts as a terminal does: a tab to the next stop of eight,
+// every character as one.
+func TestColumns(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want int
+	}{
+		{"  -v\tdebug logging", 21},
+		{"    \t—a", 10},
+		{"\t\tx", 17},
+		{"", 0},
+	} {
+		if got := columns(tc.line); got != tc.want {
+			t.Errorf("columns(%q) = %d, want %d", tc.line, got, tc.want)
 		}
 	}
 }

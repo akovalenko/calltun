@@ -479,3 +479,9 @@ func restartExit(t *testing.T, port uint16, deadLink bool) {
 		t.Fatal("exit session did not stop on cancel")
 	}
 }
+
+// exit's -h fits the width as the other subcommands' does; it is checked
+// here because exit parses its flags only in this build.
+func TestExitHelp(t *testing.T) {
+	helpMatchesUsage(t, captureStderr(t, usage), "exit")
+}

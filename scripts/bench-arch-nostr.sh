@@ -72,8 +72,8 @@ iptables -C FORWARD -s 10.231.21.0/24 -d 10.231.20.0/24 -j ACCEPT 2>/dev/null ||
 
 cd /root/calltun
 rm -f nostr-a.key nostr-b.key
-NPUB_A=$("$CALLTUN" nostr-keygen nostr-a.key | awk '/^pub:/ {print $2}')
-NPUB_B=$("$CALLTUN" nostr-keygen nostr-b.key | awk '/^pub:/ {print $2}')
+NPUB_A=$("$CALLTUN" nostr-keygen nostr-a.key)
+NPUB_B=$("$CALLTUN" nostr-keygen nostr-b.key)
 echo "npub A (accept, ct-a): $NPUB_A"
 echo "npub B (up,     ct-b): $NPUB_B"
 

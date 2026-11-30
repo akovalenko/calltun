@@ -156,7 +156,7 @@ func usage() {
   calltun offer --link NAME
       sshd-forced bridge
   calltun nostr-keygen FILE
-      mint a nostr identity, print keys
+      mint a nostr identity, print its public key
   calltun relay-probe [--relays LIST] [--at 1,10,20,30,60] [--window 4s]
       measure relays as calltun uses them
   calltun version
@@ -186,12 +186,16 @@ STUN list:       comma-separated host[:port] entries — candidates, not a set
 }
 
 // parseFlags parses a subcommand's args with a FlagSet of its own: -h prints
-// the flag defaults and returns errHelp, a bad flag returns a *usageError.
+// the subcommand's usage (newFlagSet) and returns errHelp, a bad flag
+// returns a *usageError.
 func parseFlags(fs *flag.FlagSet, args []string) error {
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			printDefaults(os.Stdout, fs)
+			// flag calls Usage itself on -h, into the discarded output; this
+			// is the print.
+			fs.SetOutput(os.Stdout)
+			fs.Usage()
 			return errHelp
 		}
 		return &usageError{err}

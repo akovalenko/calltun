@@ -40,6 +40,8 @@ func TestMainExitCodes(t *testing.T) {
 		{name: "offer without link", args: []string{"offer"}, want: 1},
 		{name: "exit without tunnel address", args: []string{"exit"}, want: 1},
 		{name: "nostr-keygen without file", args: []string{"nostr-keygen"}, want: 1},
+		{name: "nostr-keygen help", args: []string{"nostr-keygen", "-h"}, want: 0},
+		{name: "nostr-keygen bad flag", args: []string{"nostr-keygen", "--bogus"}, want: 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
