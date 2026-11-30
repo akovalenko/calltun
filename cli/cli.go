@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 )
 
 const (
@@ -133,9 +134,16 @@ func Main(args []string) int {
 	}
 }
 
-// usageWidth is the column count the usage is laid out to fit. The text is
-// wrapped by hand; TestUsageFitsWidth holds it to that.
-const usageWidth = 80
+const (
+	// usageWidth is the column count the usage is laid out to fit. The text
+	// of usage is wrapped by hand (TestUsageFitsWidth holds it to that), a
+	// flag's description by printDefaults.
+	usageWidth = 80
+
+	// flagIndent is the column a flag's description starts at: where the tab
+	// after "  -name type" lands.
+	flagIndent = 8
+)
 
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
@@ -183,13 +191,77 @@ func parseFlags(fs *flag.FlagSet, args []string) error {
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fs.SetOutput(os.Stdout)
-			fs.PrintDefaults()
+			printDefaults(os.Stdout, fs)
 			return errHelp
 		}
 		return &usageError{err}
 	}
 	return nil
+}
+
+// printDefaults writes the flags of fs in the layout of flag.PrintDefaults
+// -- "  -name type", the description under a tab -- except that a
+// description is wrapped at usageWidth: PrintDefaults does not wrap, and
+// the --stun one ran to 132 columns. A default is kept whole: on the last
+// line of its description when it fits there, else on a line of its own.
+func printDefaults(w io.Writer, fs *flag.FlagSet) {
+	width := usageWidth - flagIndent
+	fs.VisitAll(func(f *flag.Flag) {
+		name, usage := flag.UnquoteUsage(f)
+		head := "  -" + f.Name
+		if name != "" {
+			head += " " + name
+		}
+		lines := wrapText(usage, width)
+		// A default is printed unless it is the zero of its kind: "" for a
+		// string flag, "false" for a bool, the only kinds calltun registers.
+		if def := f.DefValue; def != "" && def != "false" {
+			def = fmt.Sprintf("(default %q)", def)
+			last := len(lines) - 1
+			if utf8.RuneCountInString(lines[last])+1+utf8.RuneCountInString(def) <= width {
+				lines[last] += " " + def
+			} else {
+				lines = append(lines, wrapText(def, width)...)
+			}
+		}
+		// A one-letter flag keeps its description on the same line, as
+		// PrintDefaults puts it.
+		if len(head) > 4 {
+			fmt.Fprintln(w, head)
+		} else {
+			fmt.Fprintln(w, head+"\t"+lines[0])
+			lines = lines[1:]
+		}
+		for _, l := range lines {
+			fmt.Fprintln(w, "    \t"+l)
+		}
+	})
+}
+
+// wrapText breaks s into lines of at most width columns, at spaces; a word
+// too long for a line of its own is cut. A newline in s ends a line there.
+func wrapText(s string, width int) []string {
+	var lines []string
+	for _, para := range strings.Split(s, "\n") {
+		var line []rune
+		for _, field := range strings.Fields(para) {
+			w := []rune(field)
+			if len(line) > 0 && len(line)+1+len(w) > width {
+				lines = append(lines, string(line))
+				line = nil
+			}
+			for len(w) > width { // too long for a line of its own: cut
+				lines = append(lines, string(w[:width]))
+				w = w[width:]
+			}
+			if len(line) > 0 {
+				line = append(line, ' ')
+			}
+			line = append(line, w...)
+		}
+		lines = append(lines, string(line))
+	}
+	return lines
 }
 
 // commonFlags holds the flags shared by up and accept. offer takes none of them.
