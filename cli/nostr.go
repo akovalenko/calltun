@@ -268,7 +268,7 @@ func (f *nostrFan) readOnce(ctx context.Context, url string, kick <-chan struct{
 		select {
 		case ev, ok := <-sub.Events:
 			if !ok {
-				return time.Since(start), fmt.Errorf("subscription ended: %s", relayTrouble(r))
+				return time.Since(start), subTrouble(sub, r)
 			}
 			lg.Debug("nostr: event from relay", "relay", url, "id", ev.ID)
 			fe, drop, backlog := f.ingest(ev, draining)
@@ -316,6 +316,25 @@ func relayTrouble(r *nostr.Relay) string {
 		return "read error: " + msg
 	}
 	return "no read error recorded"
+}
+
+// subTrouble says why a subscription ended before its context did. One the
+// relay closed is quoted with its reason — strfry master answers a REQ for
+// a kind it keeps behind NIP-42 AUTH with CLOSED "auth-required: …" — and
+// without one it is whatever go-nostr saw (relayTrouble).
+func subTrouble(sub *nostr.Subscription, r *nostr.Relay) error {
+	select {
+	case reason := <-sub.ClosedReason:
+		err := fmt.Errorf("subscription closed by the relay: %s", reason)
+		// Matched anywhere, not as a prefix: strfry wraps its reasons in
+		// "ERROR: ".
+		if strings.Contains(reason, "auth-required") {
+			err = fmt.Errorf("%w — the relay keeps this kind behind NIP-42 AUTH, which calltun does not do", err)
+		}
+		return err
+	default:
+		return fmt.Errorf("subscription ended: %s", relayTrouble(r))
+	}
 }
 
 // ingest unwraps a gift wrap and decides whether it enters the channel.

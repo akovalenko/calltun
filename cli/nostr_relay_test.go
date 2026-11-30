@@ -52,6 +52,10 @@ type fakeRelay struct {
 	// OK false with it.
 	refuseReason string
 
+	// closeReason: when set, every REQ is answered with CLOSED and it —
+	// what a relay does to a filter it will not serve.
+	closeReason string
+
 	mu    sync.Mutex
 	store []*nostr.Event
 	subs  map[*fakeSub]*fakeConn
@@ -162,6 +166,10 @@ func (r *fakeRelay) serve(ctx context.Context, w http.ResponseWriter, req *http.
 		switch m := nostr.ParseMessage(string(data)).(type) {
 		case *nostr.ReqEnvelope:
 			sub := &fakeSub{id: m.SubscriptionID, filters: m.Filters}
+			if r.closeReason != "" {
+				conn.send(ctx, &nostr.ClosedEnvelope{SubscriptionID: sub.id, Reason: r.closeReason})
+				continue
+			}
 			if conn.staleAt.IsZero() && len(m.Filters) > 0 && slices.Contains(m.Filters[0].Tags["p"], r.stalePub) {
 				conn.staleAt = time.Now().Add(r.staleAfter)
 			}
@@ -401,6 +409,25 @@ func TestNostrRelayRefusesAStaleWrap(t *testing.T) {
 	}
 	if got := relay.published.Load(); got != 0 {
 		t.Fatalf("the relay took %d events, want none", got)
+	}
+}
+
+// A relay that closes the subscription — strfry master does it to a REQ
+// for a kind it keeps behind NIP-42 AUTH — is given up with its reason, not
+// as a subscription that merely ended.
+func TestNostrRelayClosedReason(t *testing.T) {
+	relay := newFakeRelay()
+	relay.closeReason = "ERROR: auth-required: requested filter requires authentication"
+	relay.listen(t, "127.0.0.1:0")
+	skA, pubA, _, pubB := testIdentities(t)
+	f := &nostrFan{sk: skA, pub: pubA, peer: pubB}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := f.readOnce(ctx, relay.url, make(chan struct{}))
+	want := "subscription closed by the relay: " + relay.closeReason +
+		" — the relay keeps this kind behind NIP-42 AUTH, which calltun does not do"
+	if err == nil || err.Error() != want {
+		t.Fatalf("readOnce came to %v, want %q", err, want)
 	}
 }
 
